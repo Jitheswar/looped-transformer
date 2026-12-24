@@ -415,12 +415,14 @@ class PreludeCoreCodaLM(nn.Module):
             nn.init.constant_(block.attn_block.norm_post.weight, core_post_scale)
             nn.init.constant_(block.mlp_block.norm_post.weight, core_post_scale)
 
-        # Variance-preserving initialization for adapter: E[||s_in||^2] ~ 0.5*(||s||^2 + ||e||^2).
-        nn.init.normal_(
-            self.adapter.weight,
-            mean=0.0,
-            std=1.0 / math.sqrt(2.0 * self.config.d_model),
-        )
+        # Identity-contractive initialization for adapter: s_in = 0.5 * s + 0.5 * e
+        # preserves the prelude/coda residual basis and has strict spectral radius 0.5.
+        d = self.config.d_model
+        with torch.no_grad():
+            self.adapter.weight.zero_()
+            eye = torch.eye(d, device=self.adapter.weight.device, dtype=self.adapter.weight.dtype)
+            self.adapter.weight[:, :d].copy_(0.5 * eye)
+            self.adapter.weight[:, d:].copy_(0.5 * eye)
 
         if self.stateloop is not None:
             sl_scale = 0.02 / math.sqrt(2.0 * max(1, self.config.core_layers))
