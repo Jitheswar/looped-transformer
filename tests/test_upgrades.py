@@ -523,3 +523,92 @@ def test_combined_promoted_stack_compile_kv_fsdp_roundtrip(tmp_path: Path) -> No
         assert mc.use_mtp is True
         assert mc.use_stateloop is False
         assert tc.optimizer == "muon"
+
+
+@pytest.mark.parametrize("tie_word_embeddings", [True, False])
+def test_chunked_linear_cross_entropy_parity(tie_word_embeddings: bool) -> None:
+    import torch.nn.functional as F
+    from looped_tf.model import chunked_linear_cross_entropy
+
+    devices = [torch.device("cpu")]
+    if torch.cuda.is_available():
+        devices.append(torch.device("cuda"))
+
+    for device in devices:
+        torch.manual_seed(7)
+        # 1. Direct kernel parity with ignore_index=-100 and uneven chunk size.
+        h_ref = torch.randn(3, 11, 32, device=device, dtype=torch.float32, requires_grad=True)
+        w_ref = torch.randn(64, 32, device=device, dtype=torch.float32, requires_grad=True)
+        labels = torch.randint(0, 64, (3, 11), device=device)
+        labels[0, :4] = -100
+        labels[2, -2:] = -100
+
+        loss_ref = F.cross_entropy(
+            F.linear(h_ref, w_ref).reshape(-1, 64), labels.reshape(-1), ignore_index=-100
+        )
+        loss_ref.backward()
+
+        h_chk = h_ref.detach().clone().requires_grad_(True)
+        w_chk = w_ref.detach().clone().requires_grad_(True)
+        loss_chk = chunked_linear_cross_entropy(h_chk, w_chk, labels, chunk_size=8, ignore_index=-100)
+        loss_chk.backward()
+
+        assert torch.allclose(loss_chk, loss_ref, atol=1.0e-5, rtol=1.0e-5), f"{device}: loss mismatch"
+        assert torch.allclose(h_chk.grad, h_ref.grad, atol=1.0e-5, rtol=1.0e-5), f"{device}: gh mismatch"
+        assert torch.allclose(w_chk.grad, w_ref.grad, atol=1.0e-5, rtol=1.0e-5), f"{device}: gw mismatch"
+
+        # 2. All-ignored batch produces exact finite zero loss and zero gradients.
+        h_ign = h_ref.detach().clone().requires_grad_(True)
+        w_ign = w_ref.detach().clone().requires_grad_(True)
+        y_ign = torch.full_like(labels, -100)
+        loss_ign = chunked_linear_cross_entropy(h_ign, w_ign, y_ign, chunk_size=8, ignore_index=-100)
+        loss_ign.backward()
+        assert torch.isfinite(loss_ign) and float(loss_ign.item()) == 0.0
+        assert torch.equal(h_ign.grad, torch.zeros_like(h_ign.grad))
+        assert torch.equal(w_ign.grad, torch.zeros_like(w_ign.grad))
+
+        # 3. Full model forward(labels=...) vs forward(labels=None) parity for tied & untied embeddings.
+        cfg = _base_cfg(
+            use_qk_norm=True,
+            use_gated_attn=True,
+            use_mtp=True,
+            mtp_loss_weight=0.3,
+            aux_depth_loss_weight=0.1,
+            tie_word_embeddings=tie_word_embeddings,
+        )
+        x = torch.randint(0, cfg.vocab_size, (2, 16), device=device)
+        y = torch.randint(0, cfg.vocab_size, (2, 16), device=device)
+        y[0, -3:] = -100
+        s0 = torch.randn(2, 16, cfg.d_model, device=device)
+
+        torch.manual_seed(42)
+        m_ref = PreludeCoreCodaLM(cfg).to(device=device, dtype=torch.float32).train()
+        torch.manual_seed(42)
+        m_chk = PreludeCoreCodaLM(cfg).to(device=device, dtype=torch.float32).train()
+
+        out_ref = m_ref(
+            x, num_steps=4, aux_step_idx=2, init_state=s0, tbptt_k=4, mtp_next_tokens=y[:, :-1].clamp(min=0)
+        )
+        l_main_ref = F.cross_entropy(out_ref.logits.reshape(-1, cfg.vocab_size), y.reshape(-1), ignore_index=-100)
+        l_aux_ref = F.cross_entropy(out_ref.aux_logits.reshape(-1, cfg.vocab_size), y.reshape(-1), ignore_index=-100)
+        l_mtp_ref = F.cross_entropy(out_ref.mtp_logits.reshape(-1, cfg.vocab_size), y[:, 1:].reshape(-1), ignore_index=-100)
+        (l_main_ref + 0.1 * l_aux_ref + 0.3 * l_mtp_ref).backward()
+
+        out_chk = m_chk(
+            x,
+            num_steps=4,
+            aux_step_idx=2,
+            init_state=s0,
+            tbptt_k=4,
+            mtp_next_tokens=y[:, :-1].clamp(min=0),
+            labels=y,
+            ce_chunk_size=7,
+        )
+        assert out_chk.loss_main is not None and out_chk.loss_aux is not None and out_chk.loss_mtp is not None
+        (out_chk.loss_main + 0.1 * out_chk.loss_aux + 0.3 * out_chk.loss_mtp).backward()
+
+        assert torch.allclose(out_chk.loss_main, l_main_ref, atol=1.0e-5, rtol=1.0e-5)
+        assert torch.allclose(out_chk.loss_aux, l_aux_ref, atol=1.0e-5, rtol=1.0e-5)
+        assert torch.allclose(out_chk.loss_mtp, l_mtp_ref, atol=1.0e-5, rtol=1.0e-5)
+        assert torch.allclose(m_chk.lm_head.weight.grad, m_ref.lm_head.weight.grad, atol=1.0e-5, rtol=1.0e-5)
+        assert torch.allclose(m_chk.tok_emb.weight.grad, m_ref.tok_emb.weight.grad, atol=1.0e-5, rtol=1.0e-5)

@@ -73,34 +73,45 @@ def tbptt_forward_and_loss(
         generator=generator,
         tbptt_k=k,
         mtp_next_tokens=mtp_next_tokens,
+        labels=labels,
     )
 
-    logits = out.logits
-    vocab_size = logits.shape[-1]
-    loss_main = F.cross_entropy(
-        logits.reshape(-1, vocab_size),
-        labels.reshape(-1),
-        ignore_index=-100,
-    )
-
-    loss_aux: Tensor | None = None
-    loss = loss_main
-    if config.aux_depth_loss_weight > 0.0 and out.aux_logits is not None:
-        loss_aux = F.cross_entropy(
-            out.aux_logits.reshape(-1, vocab_size),
+    if out.loss_main is not None:
+        loss_main = out.loss_main
+        loss_aux = out.loss_aux if config.aux_depth_loss_weight > 0.0 else None
+        loss_mtp = out.loss_mtp if use_mtp else None
+        loss = loss_main
+        if loss_aux is not None:
+            loss = loss + config.aux_depth_loss_weight * loss_aux
+        if loss_mtp is not None:
+            loss = loss + config.mtp_loss_weight * loss_mtp
+    else:
+        logits = out.logits
+        vocab_size = logits.shape[-1]
+        loss_main = F.cross_entropy(
+            logits.reshape(-1, vocab_size),
             labels.reshape(-1),
             ignore_index=-100,
         )
-        loss = loss + config.aux_depth_loss_weight * loss_aux
 
-    loss_mtp: Tensor | None = None
-    if use_mtp and out.mtp_logits is not None:
-        loss_mtp = F.cross_entropy(
-            out.mtp_logits.reshape(-1, vocab_size),
-            labels[:, 1:].reshape(-1),
-            ignore_index=-100,
-        )
-        loss = loss + config.mtp_loss_weight * loss_mtp
+        loss_aux = None
+        loss = loss_main
+        if config.aux_depth_loss_weight > 0.0 and out.aux_logits is not None:
+            loss_aux = F.cross_entropy(
+                out.aux_logits.reshape(-1, vocab_size),
+                labels.reshape(-1),
+                ignore_index=-100,
+            )
+            loss = loss + config.aux_depth_loss_weight * loss_aux
+
+        loss_mtp = None
+        if use_mtp and out.mtp_logits is not None:
+            loss_mtp = F.cross_entropy(
+                out.mtp_logits.reshape(-1, vocab_size),
+                labels[:, 1:].reshape(-1),
+                ignore_index=-100,
+            )
+            loss = loss + config.mtp_loss_weight * loss_mtp
 
     return TrainStepOutput(
         loss=loss,

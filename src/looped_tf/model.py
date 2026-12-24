@@ -9,7 +9,18 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
+
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except ImportError:
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    _HAS_TRITON = False
 from torch import Tensor
 from torch.utils.checkpoint import checkpoint as activation_checkpoint
 
@@ -33,6 +44,244 @@ class ModelOutput:
     mtp_logits: Tensor | None = None
     trajectory: list[Tensor] | None = None
     num_steps: int = 0
+    loss_main: Tensor | None = None
+    loss_aux: Tensor | None = None
+    loss_mtp: Tensor | None = None
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _ce_inplace_fwd_bwd_kernel(
+        logits_ptr,
+        labels_ptr,
+        losses_ptr,
+        stride_row,
+        V: tl.constexpr,
+        ignore_index: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+        WRITE_GRAD: tl.constexpr,
+    ):
+        row_idx = tl.program_id(0)
+        row_ptr = logits_ptr + row_idx * stride_row
+        target = tl.load(labels_ptr + row_idx).to(tl.int64)
+        out_dtype = logits_ptr.dtype.element_ty
+
+        if target == ignore_index:
+            tl.store(losses_ptr + row_idx, 0.0)
+            if WRITE_GRAD:
+                zero_block = tl.zeros([BLOCK_SIZE], dtype=out_dtype)
+                for off in range(0, V, BLOCK_SIZE):
+                    cols = off + tl.arange(0, BLOCK_SIZE)
+                    tl.store(row_ptr + cols, zero_block, mask=cols < V)
+            return
+
+        m = -float("inf")
+        d = 0.0
+        for off in range(0, V, BLOCK_SIZE):
+            cols = off + tl.arange(0, BLOCK_SIZE)
+            x = tl.load(row_ptr + cols, mask=cols < V, other=-float("inf")).to(tl.float32)
+            m_new = tl.maximum(m, tl.max(x, axis=0))
+            d = d * tl.exp(m - m_new) + tl.sum(tl.exp(x - m_new), axis=0)
+            m = m_new
+
+        target_val = tl.load(row_ptr + target).to(tl.float32)
+        tl.store(losses_ptr + row_idx, (m + tl.log(d)) - target_val)
+
+        if WRITE_GRAD:
+            inv_d = 1.0 / d
+            for off in range(0, V, BLOCK_SIZE):
+                cols = off + tl.arange(0, BLOCK_SIZE)
+                mask = cols < V
+                x = tl.load(row_ptr + cols, mask=mask, other=-float("inf")).to(tl.float32)
+                p = tl.exp(x - m) * inv_d
+                p = tl.where(cols.to(tl.int64) == target, p - 1.0, p)
+                tl.store(row_ptr + cols, p.to(out_dtype), mask=mask)
+
+
+class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
+    """Zero-recompute chunked linear projection + fused in-place Triton cross-entropy.
+
+    Computes loss and exact gradients (d_hidden, d_weight) chunk-by-chunk during
+    forward, overwriting chunk logits in-place with d_logits and saving only
+    (grad_h, grad_w) for backward (safe under FSDP FULL_SHARD resharding).
+    Falls back to pure PyTorch on CPU or when Triton is unavailable.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden: Tensor,
+        weight: Tensor,
+        labels: Tensor,
+        chunk_size: int = 1024,
+        ignore_index: int = -100,
+    ) -> Tensor:
+        orig_h_dtype = hidden.dtype
+        orig_w_dtype = weight.dtype
+        dev = hidden.device
+        dev_type = dev.type
+        compute_dtype = (
+            torch.get_autocast_dtype(dev_type)
+            if torch.is_autocast_enabled(dev_type)
+            else orig_h_dtype
+        )
+
+        h_2d = hidden.reshape(-1, hidden.shape[-1])
+        y_1d = labels.reshape(-1).contiguous()
+        n_tokens, d_model = h_2d.shape
+        vocab_size = weight.shape[0]
+
+        need_gh = bool(ctx.needs_input_grad[0])
+        need_gw = bool(ctx.needs_input_grad[1])
+        need_grad = need_gh or need_gw
+
+        if n_tokens == 0:
+            ctx.has_gh = need_gh
+            ctx.has_gw = need_gw
+            ctx.h_shape = hidden.shape
+            if need_grad:
+                ctx.save_for_backward(
+                    torch.zeros((0, d_model), device=dev, dtype=orig_h_dtype)
+                    if need_gh
+                    else torch.empty(0, device=dev),
+                    torch.zeros((vocab_size, d_model), device=dev, dtype=orig_w_dtype)
+                    if need_gw
+                    else torch.empty(0, device=dev),
+                )
+            return torch.zeros((), device=dev, dtype=torch.float32)
+
+        w_c = weight if weight.dtype == compute_dtype else weight.to(compute_dtype)
+
+        valid_mask_all = y_1d != ignore_index
+        valid_count_f = valid_mask_all.sum().to(torch.float32)
+        inv_n = torch.where(
+            valid_count_f > 0, valid_count_f.reciprocal(), torch.zeros_like(valid_count_f)
+        )
+
+        use_triton = _HAS_TRITON and hidden.is_cuda
+        block_size = min(4096, triton.next_power_of_2(vocab_size)) if use_triton else 0
+
+        loss_sum = torch.zeros((), device=dev, dtype=torch.float32)
+        grad_h = (
+            torch.empty((n_tokens, d_model), device=dev, dtype=orig_h_dtype)
+            if need_gh
+            else None
+        )
+        grad_w_c: Tensor | None = None
+        grad_w_f: Tensor | None = (
+            torch.zeros((vocab_size, d_model), device=dev, dtype=torch.float32)
+            if (need_gw and not use_triton)
+            else None
+        )
+
+        for start in range(0, n_tokens, chunk_size):
+            end = min(start + chunk_size, n_tokens)
+            c_len = end - start
+            h_c = h_2d[start:end]
+            h_c_comp = h_c if h_c.dtype == compute_dtype else h_c.to(compute_dtype)
+            y_c = y_1d[start:end]
+
+            if use_triton:
+                logits_c = F.linear(h_c_comp, w_c).contiguous()
+                nll_c = torch.empty((c_len,), device=dev, dtype=torch.float32)
+                _ce_inplace_fwd_bwd_kernel[(c_len,)](
+                    logits_c,
+                    y_c,
+                    nll_c,
+                    logits_c.stride(0),
+                    V=vocab_size,
+                    ignore_index=ignore_index,
+                    BLOCK_SIZE=block_size,
+                    WRITE_GRAD=need_grad,
+                    num_warps=8,
+                )
+                loss_sum = loss_sum + nll_c.sum()
+                if need_grad:
+                    dl_c = logits_c
+                    if need_gh and grad_h is not None:
+                        grad_h[start:end] = (dl_c @ w_c).to(orig_h_dtype)
+                    if need_gw:
+                        if grad_w_c is None:
+                            grad_w_c = dl_c.T @ h_c_comp
+                        else:
+                            grad_w_c.addmm_(dl_c.T, h_c_comp)
+                del logits_c, nll_c
+            else:
+                vm_c = valid_mask_all[start:end]
+                vm_f = vm_c.to(torch.float32)
+                y_safe = y_c.masked_fill(~vm_c, 0)
+                logits_f = F.linear(h_c_comp, w_c).float()
+                log_p_c = F.log_softmax(logits_f, dim=-1)
+                del logits_f
+                nll_c = -log_p_c.gather(-1, y_safe.unsqueeze(-1)).squeeze(-1)
+                loss_sum = loss_sum + (nll_c * vm_f).sum()
+
+                if need_grad:
+                    p_c = log_p_c.exp_()
+                    p_c.scatter_add_(
+                        -1,
+                        y_safe.unsqueeze(-1),
+                        -torch.ones((c_len, 1), device=dev, dtype=torch.float32),
+                    )
+                    p_c.mul_(vm_f.unsqueeze(-1))
+                    dl_c = p_c.to(compute_dtype)
+                    del p_c
+                    if need_gh and grad_h is not None:
+                        grad_h[start:end] = (dl_c @ w_c).to(orig_h_dtype)
+                    if need_gw and grad_w_f is not None:
+                        grad_w_f.add_((dl_c.T @ h_c_comp).float())
+                    del dl_c
+                else:
+                    del log_p_c
+
+        loss = loss_sum * inv_n
+        if need_grad:
+            if grad_h is not None:
+                grad_h.mul_(inv_n.to(orig_h_dtype))
+            if need_gw:
+                if use_triton:
+                    assert grad_w_c is not None
+                    grad_w = grad_w_c.to(orig_w_dtype)
+                    grad_w.mul_(inv_n.to(orig_w_dtype))
+                    del grad_w_c
+                else:
+                    assert grad_w_f is not None
+                    grad_w = grad_w_f.mul_(inv_n).to(orig_w_dtype)
+                    del grad_w_f
+            else:
+                grad_w = None
+            ctx.save_for_backward(
+                grad_h if grad_h is not None else torch.empty(0, device=dev),
+                grad_w if grad_w is not None else torch.empty(0, device=dev),
+            )
+            ctx.h_shape = hidden.shape
+            ctx.has_gh = need_gh
+            ctx.has_gw = need_gw
+        else:
+            ctx.has_gh = False
+            ctx.has_gw = False
+        return loss
+
+    @staticmethod
+    def backward(ctx, grad_output: Tensor):
+        if not (ctx.has_gh or ctx.has_gw):
+            return None, None, None, None, None
+        grad_h, grad_w = ctx.saved_tensors
+        out_gh = (grad_h * grad_output.to(grad_h.dtype)).reshape(ctx.h_shape) if ctx.has_gh else None
+        out_gw = (grad_w * grad_output.to(grad_w.dtype)) if ctx.has_gw else None
+        return out_gh, out_gw, None, None, None
+
+
+def chunked_linear_cross_entropy(
+    hidden: Tensor,
+    weight: Tensor,
+    labels: Tensor,
+    chunk_size: int = 1024,
+    ignore_index: int = -100,
+) -> Tensor:
+    """Compute cross-entropy over `hidden @ weight.T` without materializing full logits."""
+    return _ChunkedLinearCrossEntropyFn.apply(hidden, weight, labels, chunk_size, ignore_index)
 
 
 class MTPHead(nn.Module):
@@ -382,6 +631,8 @@ class PreludeCoreCodaLM(nn.Module):
         generator: torch.Generator | None = None,
         tbptt_k: int | None = None,
         mtp_next_tokens: Tensor | None = None,
+        labels: Tensor | None = None,
+        ce_chunk_size: int = 1024,
     ) -> ModelOutput:
         """Forward pass supporting both unrolled evaluation and truncated BPTT training.
 
@@ -476,13 +727,54 @@ class PreludeCoreCodaLM(nn.Module):
             kv_cache=kv_cache,
             cache_slot_indices=cache_slot_indices,
         )
-        logits = self.lm_head(self.final_norm(h_coda))
-        mtp_logits: Tensor | None = None
-        if (
+        has_mtp = (
             self.mtp_head is not None
             and mtp_next_tokens is not None
             and h_coda.shape[1] > 1
-        ):
+        )
+        if labels is not None:
+            loss_main = chunked_linear_cross_entropy(
+                self.final_norm(h_coda),
+                self.lm_head.weight,
+                labels,
+                chunk_size=ce_chunk_size,
+            )
+            loss_mtp: Tensor | None = None
+            if has_mtp:
+                assert mtp_next_tokens is not None
+                e_next = self.tok_emb(mtp_next_tokens)
+                h_mtp = self.mtp_head(h_coda[:, :-1, :], e_next, rope=self.rope)
+                loss_mtp = chunked_linear_cross_entropy(
+                    self.final_norm(h_mtp),
+                    self.lm_head.weight,
+                    labels[:, 1:],
+                    chunk_size=ce_chunk_size,
+                )
+            loss_aux: Tensor | None = None
+            if s_aux is not None:
+                h_aux = self.run_coda_hidden(s_aux, position_ids=position_ids, attn_mask=attn_mask)
+                loss_aux = chunked_linear_cross_entropy(
+                    self.final_norm(h_aux),
+                    self.lm_head.weight,
+                    labels,
+                    chunk_size=ce_chunk_size,
+                )
+            return ModelOutput(
+                logits=h_coda.new_empty(0),
+                final_state=s,
+                aux_logits=None,
+                mtp_logits=None,
+                trajectory=trajectory,
+                num_steps=r,
+                loss_main=loss_main,
+                loss_aux=loss_aux,
+                loss_mtp=loss_mtp,
+            )
+
+        logits = self.lm_head(self.final_norm(h_coda))
+        mtp_logits: Tensor | None = None
+        if has_mtp:
+            assert mtp_next_tokens is not None
             e_next = self.tok_emb(mtp_next_tokens)
             h_mtp = self.mtp_head(h_coda[:, :-1, :], e_next, rope=self.rope)
             mtp_logits = self.lm_head(self.final_norm(h_mtp))
