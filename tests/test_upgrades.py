@@ -1,0 +1,525 @@
+"""Systems & correctness gates for frontier research upgrades (opt-in flags)."""
+
+from __future__ import annotations
+
+import gc
+import os
+import socket
+from pathlib import Path
+
+import pytest
+import torch
+import torch._dynamo
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+from torch.distributed.fsdp import MixedPrecision
+from torch.distributed.fsdp.wrap import ModuleWrapPolicy
+
+from looped_tf import (
+    CDBRequest,
+    ContinuousDepthBatcher,
+    HybridMuonAdamW,
+    LoopedTransformerConfig,
+    PreludeCoreCodaLM,
+    TrainConfig,
+    TransformerBlock,
+    build_optimizer,
+    create_kv_cache,
+    load_training_checkpoint,
+    save_training_checkpoint,
+)
+from looped_tf.train_step import tbptt_forward_and_loss
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _base_cfg(**overrides) -> LoopedTransformerConfig:
+    kwargs = dict(
+        vocab_size=256,
+        d_model=64,
+        n_heads=4,
+        n_kv_heads=2,
+        mlp_hidden_dim=176,
+        prelude_layers=2,
+        core_layers=2,
+        coda_layers=2,
+        max_seq_len=64,
+        r_min=1,
+        r_max=32,
+        r_mean=8.0,
+        r_sigma=0.5,
+        default_r=8,
+        k_bptt=4,
+        aux_depth_loss_weight=0.1,
+    )
+    kwargs.update(overrides)
+    return LoopedTransformerConfig(**kwargs)
+
+
+def _assert_zero_recompiles(cfg: LoopedTransformerConfig) -> None:
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    use_amp = device.type == "cuda"
+
+    torch.manual_seed(0)
+    model = PreludeCoreCodaLM(cfg).to(device=device, dtype=dtype).train()
+    model.compile_modules(mode="default")
+
+    input_ids = torch.randint(0, cfg.vocab_size, (2, 32), device=device)
+    labels = torch.randint(0, cfg.vocab_size, (2, 32), device=device)
+
+    torch._dynamo.reset()
+    torch._dynamo.utils.counters.clear()
+
+    # Warmup both r > k_bptt and r <= k_bptt paths.
+    for w_r, w_aux in ((10, 8), (3, 1)):
+        with torch.amp.autocast(device.type, dtype=dtype, enabled=use_amp):
+            out = tbptt_forward_and_loss(
+                model, input_ids, labels, cfg, num_steps=w_r, aux_step_idx=w_aux, k_bptt=cfg.k_bptt
+            )
+        out.loss.backward()
+        model.zero_grad(set_to_none=True)
+
+    torch._dynamo.utils.counters.clear()
+
+    for r in (4, 12, 8, 24, 6, 10, 16, 3, 20, 5):
+        aux_idx = (r - 2) if r > 2 else None
+        with torch.amp.autocast(device.type, dtype=dtype, enabled=use_amp):
+            out = tbptt_forward_and_loss(
+                model, input_ids, labels, cfg, num_steps=r, aux_step_idx=aux_idx, k_bptt=cfg.k_bptt
+            )
+        assert torch.isfinite(out.loss), f"Non-finite loss at r={r}"
+        out.loss.backward()
+        model.zero_grad(set_to_none=True)
+
+    recompiles = sum(torch._dynamo.utils.counters["recompiles"].values())
+    assert recompiles == 0, f"Unexpected recompiles: {dict(torch._dynamo.utils.counters['recompiles'])}"
+
+
+def _assert_kv_parity_fp32(cfg: LoopedTransformerConfig, mode: str = "recycled", r: int = 1) -> None:
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.manual_seed(42)
+    model = PreludeCoreCodaLM(cfg).to(device=device, dtype=torch.float32).eval()
+    input_ids = torch.randint(0, cfg.vocab_size, (2, 16), device=device)
+    with torch.no_grad():
+        e = model.run_prelude(input_ids)
+        s0 = model.init_recurrent_state(e, generator=torch.Generator(device=device).manual_seed(99))
+        uncached = model(input_ids, num_steps=r, init_state=s0).logits
+
+    cache = create_kv_cache(cfg, batch_size=2, max_seq_len=64, device=device, dtype=torch.float32, num_steps=r, mode=mode)
+    chunks = []
+    with torch.no_grad():
+        for t in range(input_ids.shape[1]):
+            pos = torch.tensor([t], device=device, dtype=torch.long)
+            out = model(
+                input_ids[:, t : t + 1],
+                num_steps=r,
+                position_ids=pos,
+                kv_cache=cache,
+                init_state=s0[:, t : t + 1, :],
+            )
+            cache.commit_exit(position_ids=pos)
+            chunks.append(out.logits)
+    cached = torch.cat(chunks, dim=1)
+    max_diff = float((uncached - cached).abs().max().item())
+    assert max_diff <= 1.0e-4, f"KV parity failed ({mode}, r={r}): max_diff={max_diff:.6e}"
+
+
+def _assert_flat_tbptt_vram(cfg: LoopedTransformerConfig) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for flat VRAM test")
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    model = PreludeCoreCodaLM(cfg).to(device=device, dtype=torch.bfloat16).train()
+    x = torch.randint(0, cfg.vocab_size, (8, 64), device=device)
+    y = torch.randint(0, cfg.vocab_size, (8, 64), device=device)
+
+    def _peak(r: int) -> int:
+        model.zero_grad(set_to_none=True)
+        gc.collect()
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            out = tbptt_forward_and_loss(model, x, y, cfg, num_steps=r, aux_step_idx=max(0, r - 3), k_bptt=cfg.k_bptt)
+        out.loss.backward()
+        torch.cuda.synchronize()
+        p = int(torch.cuda.max_memory_allocated())
+        model.zero_grad(set_to_none=True)
+        return p
+
+    _ = _peak(8)
+    peaks = {r: _peak(r) for r in (8, 32, 64)}
+    spread = (max(peaks.values()) - min(peaks.values())) / min(peaks.values())
+    assert spread <= 0.05, f"Peak VRAM spread exceeded 5%: {peaks} (spread={spread:.4f})"
+
+
+def _assert_fsdp_step(cfg: LoopedTransformerConfig) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for FSDP test")
+    port = _find_free_port()
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(backend="gloo", rank=0, world_size=1)
+    try:
+        device = torch.device("cuda", 0)
+        torch.cuda.set_device(device)
+        base = PreludeCoreCodaLM(cfg).to(device=device).train()
+        base.compile_modules(mode="default")
+        fsdp = FSDP(
+            base,
+            auto_wrap_policy=ModuleWrapPolicy({TransformerBlock}),
+            mixed_precision=MixedPrecision(
+                param_dtype=torch.bfloat16, reduce_dtype=torch.bfloat16, buffer_dtype=torch.bfloat16
+            ),
+            device_id=device,
+            use_orig_params=True,
+        )
+        opt = torch.optim.AdamW(fsdp.parameters(), lr=1e-3)
+        x = torch.randint(0, cfg.vocab_size, (2, 16), device=device)
+        y = torch.randint(0, cfg.vocab_size, (2, 16), device=device)
+        for r in (4, 8):
+            opt.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                out = tbptt_forward_and_loss(fsdp, x, y, cfg, num_steps=r, aux_step_idx=r - 1, k_bptt=2)  # type: ignore[arg-type]
+            assert torch.isfinite(out.loss)
+            out.loss.backward()
+            assert torch.isfinite(fsdp.clip_grad_norm_(1.0))
+            opt.step()
+    finally:
+        dist.destroy_process_group()
+
+
+def _assert_safetensors_roundtrip(cfg: LoopedTransformerConfig, tmp_path: Path) -> None:
+    torch.manual_seed(11)
+    model = PreludeCoreCodaLM(cfg).eval()
+    ckpt = tmp_path / "ckpt"
+    model.save_pretrained(ckpt)
+    reloaded = PreludeCoreCodaLM.from_pretrained(ckpt).eval()
+    x = torch.randint(0, cfg.vocab_size, (2, 12))
+    with torch.no_grad():
+        e = model.run_prelude(x)
+        s0 = model.init_recurrent_state(e, generator=torch.Generator().manual_seed(3))
+        assert torch.equal(model(x, num_steps=4, init_state=s0).logits, reloaded(x, num_steps=4, init_state=s0).logits)
+
+
+# ---- Upgrade 1: QK-Norm ----
+
+def test_qk_norm_compile_kv_fsdp_roundtrip(tmp_path: Path) -> None:
+    cfg = _base_cfg(use_qk_norm=True)
+    model = PreludeCoreCodaLM(cfg)
+    for blk in list(model.prelude) + list(model.core) + list(model.coda):
+        assert blk.attn.q_norm is not None and blk.attn.k_norm is not None
+    assert PreludeCoreCodaLM(_base_cfg()).core[0].attn.q_norm is None
+
+    _assert_zero_recompiles(cfg)
+    _assert_kv_parity_fp32(cfg, mode="recycled", r=1)
+    _assert_kv_parity_fp32(cfg, mode="copy_on_exit", r=1)
+    _assert_kv_parity_fp32(cfg, mode="exact_depth", r=4)
+    _assert_flat_tbptt_vram(_base_cfg(use_qk_norm=True, r_max=64, k_bptt=4))
+    _assert_fsdp_step(cfg)
+    _assert_safetensors_roundtrip(cfg, tmp_path)
+
+
+# ---- Upgrade 2: Qwen Headwise Post-SDPA Gated Attention ----
+
+def test_gated_attn_compile_kv_fsdp_roundtrip(tmp_path: Path) -> None:
+    cfg = _base_cfg(use_gated_attn=True)
+    model = PreludeCoreCodaLM(cfg)
+    for blk in list(model.prelude) + list(model.core) + list(model.coda):
+        assert blk.attn.attn_gate is not None
+    default_model = PreludeCoreCodaLM(_base_cfg())
+    assert default_model.core[0].attn.attn_gate is None
+    assert model.estimate_flops(1, 16, 4) > default_model.estimate_flops(1, 16, 4)
+
+    _assert_zero_recompiles(cfg)
+    _assert_kv_parity_fp32(cfg, mode="recycled", r=1)
+    _assert_kv_parity_fp32(cfg, mode="copy_on_exit", r=1)
+    _assert_kv_parity_fp32(cfg, mode="exact_depth", r=4)
+    _assert_flat_tbptt_vram(_base_cfg(use_gated_attn=True, r_max=64, k_bptt=4))
+    _assert_fsdp_step(cfg)
+    _assert_safetensors_roundtrip(cfg, tmp_path)
+
+
+# ---- Upgrade 3: StateLoop Selective-SSM Persistent Loop State ----
+
+def test_stateloop_compile_kv_cdb_fsdp_roundtrip(tmp_path: Path) -> None:
+    cfg = _base_cfg(use_stateloop=True, stateloop_dim_ratio=0.5)
+    model = PreludeCoreCodaLM(cfg)
+    assert model.stateloop is not None and model.stateloop.state_dim == 32
+    default_model = PreludeCoreCodaLM(_base_cfg())
+    assert default_model.stateloop is None
+    assert model.estimate_flops(1, 16, 4) > default_model.estimate_flops(1, 16, 4)
+
+    x = torch.randint(0, cfg.vocab_size, (2, 16))
+    y = torch.randint(0, cfg.vocab_size, (2, 16))
+    out = tbptt_forward_and_loss(model, x, y, cfg, num_steps=8, aux_step_idx=6, k_bptt=4)
+    out.loss.backward()
+    for name, p in model.stateloop.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), f"Bad grad on stateloop.{name}"
+        assert p.grad.abs().sum().item() > 0.0, f"Zero grad on stateloop.{name}"
+
+    model.eval()
+    cdb = ContinuousDepthBatcher(model, max_active_slots=4, min_stage_batch=2, tau=1e-2, r_min=2, r_max=6)
+    reqs = [CDBRequest(request_id=i, token_id=i + 1, position=0) for i in range(6)]
+    res = cdb.run(reqs, sync_cuda=False)
+    assert res.logits.shape == (6, cfg.vocab_size) and torch.isfinite(res.logits).all()
+
+    _assert_zero_recompiles(cfg)
+    _assert_kv_parity_fp32(cfg, mode="recycled", r=1)
+    _assert_kv_parity_fp32(cfg, mode="copy_on_exit", r=1)
+    _assert_kv_parity_fp32(cfg, mode="exact_depth", r=4)
+    _assert_flat_tbptt_vram(_base_cfg(use_stateloop=True, r_max=64, k_bptt=4))
+    _assert_fsdp_step(cfg)
+    _assert_safetensors_roundtrip(cfg, tmp_path)
+
+
+# ---- Upgrade 4: DeepSeek-V3 Shared-Head Multi-Token Prediction ----
+
+def test_mtp_compile_kv_fsdp_roundtrip(tmp_path: Path) -> None:
+    cfg = _base_cfg(use_mtp=True, mtp_loss_weight=0.3)
+    model = PreludeCoreCodaLM(cfg)
+    assert model.mtp_head is not None and isinstance(model.mtp_head.block, TransformerBlock)
+    assert PreludeCoreCodaLM(_base_cfg()).mtp_head is None
+
+    x = torch.randint(0, cfg.vocab_size, (2, 16))
+    y = torch.randint(0, cfg.vocab_size, (2, 16))
+    out = tbptt_forward_and_loss(model, x, y, cfg, num_steps=8, aux_step_idx=6, k_bptt=4)
+    assert out.loss_mtp is not None and torch.isfinite(out.loss_mtp)
+    out.loss.backward()
+    for name, p in model.mtp_head.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), f"Bad grad on mtp_head.{name}"
+        assert p.grad.abs().sum().item() > 0.0, f"Zero grad on mtp_head.{name}"
+
+    with torch.no_grad():
+        assert model(x, num_steps=4).mtp_logits is None
+
+    _assert_zero_recompiles(cfg)
+    _assert_kv_parity_fp32(cfg, mode="recycled", r=1)
+    _assert_kv_parity_fp32(cfg, mode="copy_on_exit", r=1)
+    _assert_kv_parity_fp32(cfg, mode="exact_depth", r=4)
+    _assert_flat_tbptt_vram(_base_cfg(use_mtp=True, r_max=64, k_bptt=4))
+    _assert_fsdp_step(cfg)
+    _assert_safetensors_roundtrip(cfg, tmp_path)
+
+
+# ---- Upgrade 5: Hybrid Muon + AdamW Optimizer ----
+
+def test_muon_param_routing_and_step() -> None:
+    cfg = _base_cfg(use_gated_attn=True, use_mtp=True)
+    model = PreludeCoreCodaLM(cfg).train()
+    opt = build_optimizer(model, TrainConfig(optimizer="muon", lr=3.0e-4, weight_decay=0.1))
+    assert isinstance(opt, HybridMuonAdamW)
+
+    muon_set = {id(p) for p in opt.param_groups[0]["params"]}
+    assert id(model.tok_emb.weight) not in muon_set
+    assert id(model.lm_head.weight) not in muon_set
+    assert id(model.adapter.weight) in muon_set
+    assert id(model.core[0].attn.q_proj.weight) in muon_set
+    assert model.core[0].attn.attn_gate is not None
+    assert id(model.core[0].attn.attn_gate.weight) in muon_set
+    assert model.mtp_head is not None
+    assert id(model.mtp_head.proj.weight) in muon_set
+
+    x = torch.randint(0, cfg.vocab_size, (2, 16))
+    y = torch.randint(0, cfg.vocab_size, (2, 16))
+    w_before = model.core[0].attn.q_proj.weight.detach().clone()
+    out = tbptt_forward_and_loss(model, x, y, cfg, num_steps=4, k_bptt=4)
+    out.loss.backward()
+    opt.step()
+    assert torch.isfinite(model.core[0].attn.q_proj.weight).all()
+    assert not torch.equal(w_before, model.core[0].attn.q_proj.weight)
+
+
+def _muon_fsdp_worker(
+    rank: int,
+    world_size: int,
+    port: int,
+    init_sd: dict[str, torch.Tensor],
+    global_ids: torch.Tensor,
+    global_labels: torch.Tensor,
+    global_s0: torch.Tensor,
+    out_file: str,
+) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    try:
+        device = torch.device("cuda", 0) if torch.cuda.is_available() else torch.device("cpu")
+        if device.type == "cuda":
+            torch.cuda.set_device(device)
+        cfg = _base_cfg(use_gated_attn=True, use_mtp=True, aux_depth_loss_weight=0.0)
+        base = PreludeCoreCodaLM(cfg).float().train()
+        base.load_state_dict(init_sd, strict=True)
+        base = base.to(device=device)
+        orig_shapes = {n: tuple(p.shape) for n, p in base.named_parameters()}
+        fsdp = FSDP(
+            base,
+            auto_wrap_policy=ModuleWrapPolicy({TransformerBlock}),
+            device_id=device if device.type == "cuda" else None,
+            use_orig_params=True,
+        )
+        opt = build_optimizer(fsdp, TrainConfig(optimizer="muon", lr=1.0e-3, weight_decay=0.1), orig_shapes=orig_shapes)
+
+        local_bsz = global_ids.shape[0] // world_size
+        sl = slice(rank * local_bsz, (rank + 1) * local_bsz)
+        x_l = global_ids[sl].to(device=device)
+        y_l = global_labels[sl].to(device=device)
+        s0_l = global_s0[sl].to(device=device)
+
+        losses: list[float] = []
+        for _ in range(3):
+            opt.zero_grad(set_to_none=True)
+            out = tbptt_forward_and_loss(
+                fsdp, x_l, y_l, cfg, num_steps=4, k_bptt=4, init_state=s0_l  # type: ignore[arg-type]
+            )
+            out.loss.backward()
+            opt.step()
+            l_mean = out.loss.detach().cpu().clone()
+            dist.all_reduce(l_mean, op=dist.ReduceOp.SUM)
+            l_mean.div_(world_size)
+            losses.append(float(l_mean.item()))
+
+        if rank == 0:
+            torch.save(losses, out_file)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_muon_fsdp_2rank_vs_single_rank_parity(tmp_path: Path) -> None:
+    torch.manual_seed(17)
+    device = torch.device("cuda", 0) if torch.cuda.is_available() else torch.device("cpu")
+    cfg = _base_cfg(use_gated_attn=True, use_mtp=True, aux_depth_loss_weight=0.0)
+    ref = PreludeCoreCodaLM(cfg).float().train().to(device=device)
+    init_sd = {k: v.detach().cpu().clone() for k, v in ref.state_dict().items()}
+
+    global_ids = torch.randint(0, cfg.vocab_size, (4, 16))
+    global_labels = torch.randint(0, cfg.vocab_size, (4, 16))
+    with torch.no_grad():
+        e = ref.run_prelude(global_ids.to(device=device))
+        s0 = ref.init_recurrent_state(e, generator=torch.Generator(device=device).manual_seed(88)).cpu()
+
+    opt_ref = build_optimizer(ref, TrainConfig(optimizer="muon", lr=1.0e-3, weight_decay=0.1))
+    ref_losses: list[float] = []
+    for _ in range(3):
+        opt_ref.zero_grad(set_to_none=True)
+        out = tbptt_forward_and_loss(
+            ref,
+            global_ids.to(device=device),
+            global_labels.to(device=device),
+            cfg,
+            num_steps=4,
+            k_bptt=4,
+            init_state=s0.to(device=device),
+        )
+        out.loss.backward()
+        opt_ref.step()
+        ref_losses.append(float(out.loss.detach().item()))
+
+    port = _find_free_port()
+    out_file = str(tmp_path / "muon_fsdp.pt")
+    ctx = mp.get_context("spawn")
+    procs = [
+        ctx.Process(
+            target=_muon_fsdp_worker,
+            args=(r, 2, port, init_sd, global_ids, global_labels, s0, out_file),
+        )
+        for r in range(2)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join()
+    assert all(p.exitcode == 0 for p in procs), f"Worker failed: {[p.exitcode for p in procs]}"
+
+    fsdp_losses = torch.load(out_file, map_location="cpu", weights_only=False)
+    for i, (lr_, lf_) in enumerate(zip(ref_losses, fsdp_losses)):
+        assert abs(lr_ - lf_) <= 1.0e-4, f"Step {i} mismatch: single={lr_:.6f}, fsdp={lf_:.6f}"
+
+
+def test_muon_fsdp_dcp_checkpoint_resume(tmp_path: Path) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for FSDP DCP Muon test")
+
+    port = _find_free_port()
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(backend="gloo", rank=0, world_size=1)
+    try:
+        device = torch.device("cuda", 0)
+        torch.cuda.set_device(device)
+        cfg = _base_cfg(use_gated_attn=True, use_mtp=True)
+        train_cfg = TrainConfig(optimizer="muon", lr=1.0e-3, weight_decay=0.1)
+        x = torch.randint(0, cfg.vocab_size, (2, 16), device=device)
+        y = torch.randint(0, cfg.vocab_size, (2, 16), device=device)
+
+        def _build(seed: int):
+            torch.manual_seed(seed)
+            torch.cuda.manual_seed_all(seed)
+            base = PreludeCoreCodaLM(cfg).to(device=device).float().train()
+            orig_shapes = {n: tuple(p.shape) for n, p in base.named_parameters()}
+            fsdp = FSDP(base, auto_wrap_policy=ModuleWrapPolicy({TransformerBlock}), device_id=device, use_orig_params=True)
+            opt = build_optimizer(fsdp, train_cfg, orig_shapes=orig_shapes)
+            return fsdp, opt
+
+        m_ref, o_ref = _build(21)
+        ref_losses = []
+        for s in range(4):
+            o_ref.zero_grad(set_to_none=True)
+            out = tbptt_forward_and_loss(m_ref, x, y, cfg, num_steps=4, k_bptt=4, generator=torch.Generator(device=device).manual_seed(100 + s))
+            out.loss.backward()
+            o_ref.step()
+            ref_losses.append(float(out.loss.item()))
+
+        m_run, o_run = _build(21)
+        for s in range(2):
+            o_run.zero_grad(set_to_none=True)
+            out = tbptt_forward_and_loss(m_run, x, y, cfg, num_steps=4, k_bptt=4, generator=torch.Generator(device=device).manual_seed(100 + s))
+            out.loss.backward()
+            o_run.step()
+
+        ckpt_root = tmp_path / "muon_dcp"
+        save_training_checkpoint(ckpt_root, step=2, model=m_run, optimizer=o_run, keep_last_n=2)
+        del m_run, o_run
+
+        m_res, o_res = _build(999)
+        assert load_training_checkpoint(ckpt_root, model=m_res, optimizer=o_res) == 2
+        res_losses = []
+        for s in range(2, 4):
+            o_res.zero_grad(set_to_none=True)
+            out = tbptt_forward_and_loss(m_res, x, y, cfg, num_steps=4, k_bptt=4, generator=torch.Generator(device=device).manual_seed(100 + s))
+            out.loss.backward()
+            o_res.step()
+            res_losses.append(float(out.loss.item()))
+
+        assert abs(res_losses[-1] - ref_losses[-1]) <= 1.0e-4, (
+            f"Muon DCP resume mismatch: ref={ref_losses[-1]:.6f}, res={res_losses[-1]:.6f}"
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+# ---- Combined Winning Stack Smoke Test ----
+
+def test_combined_promoted_stack_compile_kv_fsdp_roundtrip(tmp_path: Path) -> None:
+    cfg = _base_cfg(use_qk_norm=True, use_gated_attn=True, use_mtp=True, mtp_loss_weight=0.3)
+    _assert_zero_recompiles(cfg)
+    _assert_kv_parity_fp32(cfg, mode="recycled", r=1)
+    _assert_kv_parity_fp32(cfg, mode="copy_on_exit", r=1)
+    _assert_kv_parity_fp32(cfg, mode="exact_depth", r=4)
+    _assert_flat_tbptt_vram(_base_cfg(use_qk_norm=True, use_gated_attn=True, use_mtp=True, r_max=64, k_bptt=4))
+    _assert_safetensors_roundtrip(cfg, tmp_path)
+
+    from looped_tf import load_yaml_config
+    for rel in ("configs/pilot_150m.yaml", "configs/prod_1b.yaml"):
+        mc, tc = load_yaml_config(Path(__file__).resolve().parent.parent / rel)
+        assert mc.use_qk_norm is True
+        assert mc.use_gated_attn is True
+        assert mc.use_mtp is True
+        assert mc.use_stateloop is False
+        assert tc.optimizer == "muon"

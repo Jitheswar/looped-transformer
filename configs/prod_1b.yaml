@@ -1,0 +1,47 @@
+# Production ~1B unique-param config: 4-6-4, d_model=2304, FSDP + bf16 + SDPA
+model:
+  vocab_size: 32000
+  d_model: 2304
+  n_heads: 18
+  n_kv_heads: 6
+  mlp_hidden_dim: 6144
+  prelude_layers: 4
+  core_layers: 6
+  coda_layers: 4
+  max_seq_len: 4096
+  rope_theta: 500000.0
+  rms_norm_eps: 1.0e-6
+  attn_dropout: 0.0
+  tie_word_embeddings: false
+  use_step_embeddings: false
+  use_qk_norm: true
+  use_gated_attn: true
+  use_stateloop: false
+  use_mtp: true
+  mtp_loss_weight: 0.3
+  init_state_scale: 1.0
+  r_min: 1
+  r_max: 64
+  r_mean: 32.0
+  r_sigma: 0.5
+  default_r: 32
+  k_bptt: 8
+  aux_depth_loss_weight: 0.1
+  kv_cache_mode: "recycled"
+  halting_tau: 5.0e-4
+  cdb_min_batch: 4
+
+train:
+  batch_size: 2
+  seq_len: 2048
+  lr: 1.5e-4
+  weight_decay: 0.1
+  optimizer: "muon"
+  warmup_steps: 2000
+  max_steps: 100000
+  grad_clip: 1.0
+  dtype: "bfloat16"
+  distributed_strategy: "fsdp"
+  use_sdpa: true
+  seed: 42
+  log_interval: 10

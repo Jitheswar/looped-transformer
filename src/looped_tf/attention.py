@@ -1,0 +1,216 @@
+"""RoPE, GQA, SDPA/FlashAttention, and depth-aware KV cache hooks."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch import Tensor
+
+from .norms import RMSNorm
+
+if TYPE_CHECKING:
+    from .config import LoopedTransformerConfig
+    from .kv_cache import BaseLoopedKVCache
+
+
+class RotaryEmbedding(nn.Module):
+    """Precomputed Rotary Position Embedding (RoPE) table in float32."""
+
+    def __init__(self, head_dim: int, max_seq_len: int = 4096, theta: float = 10000.0) -> None:
+        super().__init__()
+        if head_dim % 2 != 0:
+            raise ValueError(f"head_dim must be even for RoPE, got {head_dim}")
+        self.head_dim = head_dim
+        self.max_seq_len = max_seq_len
+        self.theta = theta
+
+        inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self.register_buffer("cos_cached", torch.empty(0, dtype=torch.float32), persistent=False)
+        self.register_buffer("sin_cached", torch.empty(0, dtype=torch.float32), persistent=False)
+        self._build_cache(max_seq_len, device=inv_freq.device)
+
+    def _build_cache(self, seq_len: int, device: torch.device) -> None:
+        t = torch.arange(seq_len, device=device, dtype=torch.float32)
+        freqs = torch.outer(t, self.inv_freq.to(device=device, dtype=torch.float32))
+        emb = torch.cat([freqs, freqs], dim=-1)  # [seq_len, head_dim]
+        self.cos_cached = emb.cos()
+        self.sin_cached = emb.sin()
+
+    def get_cos_sin(
+        self,
+        seq_len: int,
+        device: torch.device,
+        position_ids: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        """Return `(cos, sin)` tensors shaped for broadcasting with `[B, H, T, D]`.
+
+        - If `position_ids` is `None`: returns `[1, 1, seq_len, head_dim]`.
+        - If `position_ids` has shape `[T]`: returns `[1, 1, T, head_dim]`.
+        - If `position_ids` has shape `[B, T]`: returns `[B, 1, T, head_dim]`.
+        """
+        if position_ids is not None:
+            max_pos = int(position_ids.max().item()) + 1 if position_ids.numel() > 0 else 1
+            needed = max(seq_len, max_pos)
+        else:
+            needed = seq_len
+
+        if self.cos_cached.device != device or self.cos_cached.shape[0] < needed:
+            new_len = max(needed, self.max_seq_len)
+            self._build_cache(new_len, device=device)
+
+        if position_ids is None:
+            cos = self.cos_cached[:seq_len].unsqueeze(0).unsqueeze(0)
+            sin = self.sin_cached[:seq_len].unsqueeze(0).unsqueeze(0)
+            return cos, sin
+
+        pos = position_ids.to(device=device, dtype=torch.long)
+        if pos.ndim == 1:
+            cos = self.cos_cached[pos].unsqueeze(0).unsqueeze(0)
+            sin = self.sin_cached[pos].unsqueeze(0).unsqueeze(0)
+            return cos, sin
+        if pos.ndim == 2:
+            cos = self.cos_cached[pos].unsqueeze(1)
+            sin = self.sin_cached[pos].unsqueeze(1)
+            return cos, sin
+        raise ValueError(f"position_ids must be 1D or 2D, got shape {tuple(pos.shape)}")
+
+
+def _rotate_half(x: Tensor) -> Tensor:
+    half = x.shape[-1] // 2
+    x1 = x[..., :half]
+    x2 = x[..., half:]
+    return torch.cat((-x2, x1), dim=-1)
+
+
+def apply_rotary_emb(q: Tensor, k: Tensor, cos: Tensor, sin: Tensor) -> tuple[Tensor, Tensor]:
+    """Apply RoPE in float32 and cast back to original query/key dtype."""
+    orig_dtype = q.dtype
+    q_f = q.float()
+    k_f = k.float()
+    cos_f = cos.float()
+    sin_f = sin.float()
+    q_out = (q_f * cos_f) + (_rotate_half(q_f) * sin_f)
+    k_out = (k_f * cos_f) + (_rotate_half(k_f) * sin_f)
+    return q_out.to(orig_dtype), k_out.to(orig_dtype)
+
+
+def repeat_kv(x: Tensor, n_rep: int) -> Tensor:
+    """Expand KV heads `[B, H_kv, T, D]` -> `[B, H_kv * n_rep, T, D]`."""
+    if n_rep == 1:
+        return x
+    b, h_kv, t, d = x.shape
+    return x[:, :, None, :, :].expand(b, h_kv, n_rep, t, d).reshape(b, h_kv * n_rep, t, d)
+
+
+def _merge_attn_masks(
+    attn_mask: Tensor | None,
+    cache_mask: Tensor | None,
+    dtype: torch.dtype,
+) -> Tensor | None:
+    if attn_mask is None:
+        return cache_mask
+    if cache_mask is None:
+        return attn_mask
+    if attn_mask.dtype == torch.bool and cache_mask.dtype == torch.bool:
+        return attn_mask & cache_mask
+    a = attn_mask if attn_mask.dtype != torch.bool else torch.zeros_like(
+        attn_mask, dtype=dtype
+    ).masked_fill(~attn_mask, torch.finfo(dtype).min)
+    b = cache_mask if cache_mask.dtype != torch.bool else torch.zeros_like(
+        cache_mask, dtype=dtype
+    ).masked_fill(~cache_mask, torch.finfo(dtype).min)
+    return a + b
+
+
+class GQAAttention(nn.Module):
+    """Grouped-Query Attention using PyTorch SDPA (FlashAttention on CUDA, clean fallback on CPU)."""
+
+    def __init__(self, config: LoopedTransformerConfig) -> None:
+        super().__init__()
+        self.d_model = config.d_model
+        self.n_heads = config.n_heads
+        self.n_kv_heads = config.n_kv_heads
+        self.head_dim = config.head_dim
+        self.n_rep = config.num_kv_groups
+        self.attn_dropout = config.attn_dropout
+
+        self.q_proj = nn.Linear(self.d_model, self.n_heads * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(self.d_model, self.n_kv_heads * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(self.d_model, self.n_kv_heads * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(self.n_heads * self.head_dim, self.d_model, bias=False)
+
+        if config.use_qk_norm:
+            self.q_norm: RMSNorm | None = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+            self.k_norm: RMSNorm | None = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        else:
+            self.q_norm = None
+            self.k_norm = None
+
+        if config.use_gated_attn:
+            self.attn_gate: nn.Linear | None = nn.Linear(self.d_model, self.n_heads, bias=False)
+        else:
+            self.attn_gate = None
+
+    def forward(
+        self,
+        x: Tensor,
+        rope: RotaryEmbedding,
+        position_ids: Tensor | None = None,
+        attn_mask: Tensor | None = None,
+        kv_cache: BaseLoopedKVCache | None = None,
+        layer_idx: int = 0,
+        step_idx: int = 0,
+        is_core: bool = False,
+        cache_slot_indices: Tensor | None = None,
+    ) -> Tensor:
+        bsz, q_len, _ = x.shape
+
+        q = self.q_proj(x).view(bsz, q_len, self.n_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(x).view(bsz, q_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(x).view(bsz, q_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+
+        if self.q_norm is not None and self.k_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+
+        cos, sin = rope.get_cos_sin(seq_len=q_len, device=x.device, position_ids=position_ids)
+        q, k = apply_rotary_emb(q, k, cos, sin)
+
+        cache_attn_mask: Tensor | None = None
+        if kv_cache is not None:
+            k, v, cache_attn_mask = kv_cache.update(
+                layer_idx=layer_idx,
+                k=k,
+                v=v,
+                position_ids=position_ids,
+                step_idx=step_idx,
+                is_core=is_core,
+                slot_indices=cache_slot_indices,
+            )
+
+        k_exp = repeat_kv(k, self.n_rep)
+        v_exp = repeat_kv(v, self.n_rep)
+
+        eff_mask = _merge_attn_masks(attn_mask, cache_attn_mask, dtype=q.dtype)
+        # Enforce causal masking identically on every iteration.
+        k_len = k_exp.shape[2]
+        use_is_causal = eff_mask is None and (kv_cache is None or (k_len == q_len and q_len > 1))
+
+        dropout_p = self.attn_dropout if self.training else 0.0
+        out = F.scaled_dot_product_attention(
+            q,
+            k_exp,
+            v_exp,
+            attn_mask=eff_mask,
+            dropout_p=dropout_p,
+            is_causal=use_is_causal,
+        )
+        if self.attn_gate is not None:
+            gate = torch.sigmoid(self.attn_gate(x)).transpose(1, 2).unsqueeze(-1)
+            out = out * gate
+        out = out.transpose(1, 2).contiguous().view(bsz, q_len, self.d_model)
+        return self.o_proj(out)

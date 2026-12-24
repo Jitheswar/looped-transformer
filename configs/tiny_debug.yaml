@@ -1,0 +1,41 @@
+# Tiny debug config: 2-4-2, d_model=256, for fast CPU / single-GPU tests
+model:
+  vocab_size: 2048
+  d_model: 256
+  n_heads: 4
+  n_kv_heads: 2
+  mlp_hidden_dim: 688
+  prelude_layers: 2
+  core_layers: 4
+  coda_layers: 2
+  max_seq_len: 512
+  rope_theta: 10000.0
+  rms_norm_eps: 1.0e-6
+  attn_dropout: 0.0
+  tie_word_embeddings: false
+  use_step_embeddings: false
+  init_state_scale: 1.0
+  r_min: 1
+  r_max: 64
+  r_mean: 8.0
+  r_sigma: 0.5
+  default_r: 8
+  k_bptt: 8
+  aux_depth_loss_weight: 0.1
+  kv_cache_mode: "recycled"
+  halting_tau: 5.0e-4
+  cdb_min_batch: 4
+
+train:
+  batch_size: 4
+  seq_len: 128
+  lr: 3.0e-4
+  weight_decay: 0.01
+  warmup_steps: 5
+  max_steps: 30
+  grad_clip: 1.0
+  dtype: "bfloat16"
+  distributed_strategy: "ddp"
+  use_sdpa: true
+  seed: 42
+  log_interval: 5
