@@ -77,8 +77,8 @@ def _all_gather_1d_shards(local_shard: Tensor, device: torch.device) -> tuple[Te
 class HybridMuonAdamW(torch.optim.Optimizer):
     """Single Optimizer running Muon on 2D hidden matrices and AdamW on embeddings/head/1D params.
 
-    - Uses Moonlight's RMS-matching LR scale ``0.2 * sqrt(max(rows, cols))`` so ``muon_lr = lr``
-      works cleanly out of the box.
+    - Uses RMS-matching LR scale ``0.5 * sqrt(max(rows, cols))`` so ``muon_lr = lr``
+      matches AdamW's effective entrywise update RMS out of the box.
     - Under FSDP1 (`use_orig_params=True`), keeps ``momentum_buffer`` sharded at ``p.shape``
       (100% DCP-compatible) and temporarily ``all_gather``s the flattened Nesterov update shard
       across ranks to run exact 2D Newton-Schulz orthogonalization before slicing back locally.
@@ -182,8 +182,8 @@ class HybridMuonAdamW(torch.optim.Optimizer):
             buf.lerp_(grad, 1.0 - momentum)
             update = grad.lerp(buf, momentum) if nesterov else buf
 
-            # Moonlight RMS-matching learning rate scale.
-            lr_scale = 0.2 * math.sqrt(max(rows, cols))
+            # RMS-matching learning rate scale.
+            lr_scale = 0.5 * math.sqrt(max(rows, cols))
             scaled_lr = lr * lr_scale
 
             if is_fsdp_shard:
