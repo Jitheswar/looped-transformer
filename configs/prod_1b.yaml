@@ -35,7 +35,10 @@ train:
   batch_size: 2
   seq_len: 2048
   lr: 1.5e-4
+  min_lr_ratio: 0.1
   weight_decay: 0.1
+  beta1: 0.9
+  beta2: 0.95
   optimizer: "muon"
   warmup_steps: 2000
   max_steps: 100000
@@ -43,5 +46,13 @@ train:
   dtype: "bfloat16"
   distributed_strategy: "fsdp"
   use_sdpa: true
-  seed: 42
+  compile_model: true
+  compile_mode: "default"
+  activation_checkpointing: true
+  eval_interval: 500
+  eval_batches: 8
+  eval_depths: [4, 8, 16, 32]
+  checkpoint_interval: 1000
+  keep_last_n: 3
   log_interval: 10
+  seed: 42
