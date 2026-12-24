@@ -192,22 +192,20 @@ class GQAAttention(nn.Module):
                 slot_indices=cache_slot_indices,
             )
 
-        k_exp = repeat_kv(k, self.n_rep)
-        v_exp = repeat_kv(v, self.n_rep)
-
         eff_mask = _merge_attn_masks(attn_mask, cache_attn_mask, dtype=q.dtype)
         # Enforce causal masking identically on every iteration.
-        k_len = k_exp.shape[2]
+        k_len = k.shape[2]
         use_is_causal = eff_mask is None and (kv_cache is None or (k_len == q_len and q_len > 1))
 
         dropout_p = self.attn_dropout if self.training else 0.0
         out = F.scaled_dot_product_attention(
             q,
-            k_exp,
-            v_exp,
+            k,
+            v,
             attn_mask=eff_mask,
             dropout_p=dropout_p,
             is_causal=use_is_causal,
+            enable_gqa=(self.n_rep > 1),
         )
         if self.attn_gate is not None:
             gate = torch.sigmoid(self.attn_gate(x)).transpose(1, 2).unsqueeze(-1)
