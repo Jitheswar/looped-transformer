@@ -254,3 +254,55 @@ def test_copy_on_exit_reset_clears_scratch() -> None:
     assert float(cache.k_scratch.abs().max()) == 0.0
     assert float(cache.v_scratch.abs().max()) == 0.0
     assert int(cache._last_scratch_len.abs().max()) == 0
+
+
+def test_cdb_cached_log_p_matches_reference_kl() -> None:
+    from looped_tf.halting import CDBRequest, ContinuousDepthBatcher, compute_step_kl
+
+    torch.manual_seed(9)
+    cfg = _make_config(mode="recycled")
+    model = PreludeCoreCodaLM(cfg).eval()
+    tau = 0.05
+    r_min, r_max = 2, 8
+
+    toks = [3, 17, 42, 99, 128, 255]
+    reqs = []
+    ref_depths = []
+    ref_logits = []
+    for idx, tok in enumerate(toks):
+        t = torch.tensor([[tok]], dtype=torch.long)
+        pos = torch.tensor([[0]], dtype=torch.long)
+        e = model.run_prelude(t, position_ids=pos)
+        s0 = torch.randn_like(e)
+        reqs.append(CDBRequest(request_id=idx, token_id=tok, position=0, init_state=s0.squeeze(0)))
+
+        # Reference step-by-step KL halting using compute_step_kl.
+        s = s0
+        prev_logits = None
+        halt_d = r_max
+        for d in range(1, r_max + 1):
+            s = model.core_step(s, e, step_idx=d - 1, position_ids=pos)
+            cur = model.run_logit_lens(s).squeeze(1)
+            if prev_logits is not None and d >= r_min:
+                kl_val = float(compute_step_kl(cur, prev_logits).item())
+                if kl_val < tau:
+                    halt_d = d
+                    break
+            prev_logits = cur
+        ref_depths.append(halt_d)
+        ref_logits.append(model.run_coda(s, position_ids=pos).squeeze(1))
+
+    batcher = ContinuousDepthBatcher(
+        model,
+        max_active_slots=3,
+        min_stage_batch=2,
+        r_min=r_min,
+        r_max=r_max,
+        tau=tau,
+        halting_probe="logit_lens",
+        use_kv_cache=False,
+    )
+    res = batcher.run(reqs, sync_cuda=False)
+    assert res.exit_depths.tolist() == ref_depths
+    ref_logits_t = torch.cat(ref_logits, dim=0)
+    assert torch.allclose(res.logits, ref_logits_t, atol=1.0e-5, rtol=1.0e-5)

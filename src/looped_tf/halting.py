@@ -260,7 +260,7 @@ class ContinuousDepthBatcher:
         active_mem: Tensor | None = None
         active_pos: Tensor | None = None
         active_depth: Tensor | None = None
-        active_prev_logits: Tensor | None = None
+        active_prev_log_p: Tensor | None = None
         active_req_ids: Tensor | None = None
         active_cache_slots: Tensor | None = None
 
@@ -315,7 +315,7 @@ class ContinuousDepthBatcher:
 
         def _refill_prelude() -> None:
             nonlocal active_s, active_e, active_mem, active_pos, active_depth
-            nonlocal active_prev_logits, active_req_ids, active_cache_slots
+            nonlocal active_prev_log_p, active_req_ids, active_cache_slots
 
             n_active = 0 if active_s is None else active_s.shape[0]
             n_free = self.max_active_slots - n_active
@@ -365,7 +365,7 @@ class ContinuousDepthBatcher:
             mem_new = self.model.init_loop_state(e_new)
 
             depth_new = torch.zeros((n_take,), device=device, dtype=torch.long)
-            prev_new = torch.zeros((n_take, vocab_size), device=device, dtype=dtype)
+            prev_new = torch.zeros((n_take, vocab_size), device=device, dtype=torch.float32)
             prev_valid_new = torch.zeros((n_take,), device=device, dtype=torch.bool)
 
             if active_s is None:
@@ -374,13 +374,13 @@ class ContinuousDepthBatcher:
                 active_mem = mem_new
                 active_pos = pos_t
                 active_depth = depth_new
-                active_prev_logits = prev_new
+                active_prev_log_p = prev_new
                 active_req_ids = req_ids_t
                 active_cache_slots = slots_t
                 has_prev = prev_valid_new
             else:
                 assert active_e is not None and active_pos is not None
-                assert active_depth is not None and active_prev_logits is not None
+                assert active_depth is not None and active_prev_log_p is not None
                 assert active_req_ids is not None and active_cache_slots is not None
                 active_s = torch.cat([active_s, s_new], dim=0)
                 active_e = torch.cat([active_e, e_new], dim=0)
@@ -388,7 +388,7 @@ class ContinuousDepthBatcher:
                     active_mem = torch.cat([active_mem, mem_new], dim=0)
                 active_pos = torch.cat([active_pos, pos_t], dim=0)
                 active_depth = torch.cat([active_depth, depth_new], dim=0)
-                active_prev_logits = torch.cat([active_prev_logits, prev_new], dim=0)
+                active_prev_log_p = torch.cat([active_prev_log_p, prev_new], dim=0)
                 active_req_ids = torch.cat([active_req_ids, req_ids_t], dim=0)
                 active_cache_slots = torch.cat([active_cache_slots, slots_t], dim=0)
                 has_prev = torch.cat([torch.ones(n_active, device=device, dtype=torch.bool), prev_valid_new], dim=0)
@@ -410,7 +410,7 @@ class ContinuousDepthBatcher:
                 break
 
             assert active_e is not None and active_pos is not None
-            assert active_depth is not None and active_prev_logits is not None
+            assert active_depth is not None and active_prev_log_p is not None
             assert active_req_ids is not None and active_cache_slots is not None
             if has_prev_flag is None:
                 has_prev_flag = active_depth > 0
@@ -437,12 +437,13 @@ class ContinuousDepthBatcher:
                 cache=cache,
                 cache_slots=active_cache_slots if cache is not None else None,
             )
-            kl = compute_step_kl(curr_logits, active_prev_logits)
+            curr_log_p = F.log_softmax(curr_logits.float(), dim=-1)
+            kl = (curr_log_p.exp() * (curr_log_p - active_prev_log_p)).sum(dim=-1).clamp(min=0.0)
 
             can_halt = has_prev_flag & (active_depth >= self.r_min)
             exited_mask = (can_halt & (kl < self.tau)) | (active_depth >= self.r_max)
 
-            active_prev_logits = curr_logits
+            active_prev_log_p = curr_log_p
             has_prev_flag = torch.ones((b_act,), device=device, dtype=torch.bool)
 
             if exited_mask.any():
@@ -470,7 +471,7 @@ class ContinuousDepthBatcher:
                         active_mem = active_mem[keep_mask]
                     active_pos = active_pos[keep_mask]
                     active_depth = active_depth[keep_mask]
-                    active_prev_logits = active_prev_logits[keep_mask]
+                    active_prev_log_p = active_prev_log_p[keep_mask]
                     active_req_ids = active_req_ids[keep_mask]
                     active_cache_slots = active_cache_slots[keep_mask]
                     has_prev_flag = has_prev_flag[keep_mask]
@@ -480,7 +481,7 @@ class ContinuousDepthBatcher:
                     active_mem = None
                     active_pos = None
                     active_depth = None
-                    active_prev_logits = None
+                    active_prev_log_p = None
                     active_req_ids = None
                     active_cache_slots = None
                     has_prev_flag = None
