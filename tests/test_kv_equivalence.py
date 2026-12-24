@@ -238,3 +238,19 @@ def test_recycled_fixed_point_multistep_parity() -> None:
         (F.softmax(unc_bf16.float(), dim=-1) - F.softmax(cac_bf16.float(), dim=-1)).abs().max().item()
     )
     assert prob_diff_bf16 <= 1.0e-3, f"bf16 fixed-point recycled r=4 prob_diff={prob_diff_bf16:.6e} > 1e-3"
+
+
+def test_copy_on_exit_reset_clears_scratch() -> None:
+    cfg = _make_config(mode="copy_on_exit")
+    cache = CopyOnExitCache(cfg, batch_size=2, max_seq_len=16, max_scratch_len=4, device="cpu")
+    cache.k_cache.fill_(1.0)
+    cache.v_cache.fill_(2.0)
+    cache.k_scratch.fill_(3.0)
+    cache.v_scratch.fill_(4.0)
+    cache._last_scratch_len.fill_(2)
+    cache.reset()
+    assert float(cache.k_cache.abs().max()) == 0.0
+    assert float(cache.v_cache.abs().max()) == 0.0
+    assert float(cache.k_scratch.abs().max()) == 0.0
+    assert float(cache.v_scratch.abs().max()) == 0.0
+    assert int(cache._last_scratch_len.abs().max()) == 0

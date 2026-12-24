@@ -262,6 +262,7 @@ class CopyOnExitCache(BaseLoopedKVCache):
         self.k_cache.zero_()
         self.v_cache.zero_()
         self.k_scratch.zero_()
+        self.v_scratch.zero_()
         self._last_scratch_len.zero_()
 
     def update(
