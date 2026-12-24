@@ -151,12 +151,20 @@ class PreludeCoreCodaLM(nn.Module):
             elif isinstance(module, nn.Embedding):
                 nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-        # Residual output projection scaling across all Transformer blocks.
-        for block_list in (self.prelude, self.core, self.coda):
+        # Residual output projection scaling on standard pre-RMSNorm blocks (Prelude & Coda).
+        for block_list in (self.prelude, self.coda):
             for block in block_list:
                 assert isinstance(block, TransformerBlock)
                 nn.init.normal_(block.attn.o_proj.weight, mean=0.0, std=0.02 * residual_scale)
                 nn.init.normal_(block.mlp.down_proj.weight, mean=0.0, std=0.02 * residual_scale)
+
+        # Core blocks use SandwichNorm, where norm_post washes out sublayer weight scaling;
+        # place residual scaling on norm_post.weight so Core step RMS (~0.02) matches Prelude/Coda.
+        core_post_scale = 0.02 / math.sqrt(2.0 * max(1, self.config.core_layers))
+        for block in self.core:
+            assert isinstance(block, TransformerBlock)
+            nn.init.constant_(block.attn_block.norm_post.weight, core_post_scale)
+            nn.init.constant_(block.mlp_block.norm_post.weight, core_post_scale)
 
         # Variance-preserving initialization for adapter: E[||s_in||^2] ~ 0.5*(||s||^2 + ||e||^2).
         nn.init.normal_(
