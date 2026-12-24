@@ -612,3 +612,46 @@ def test_chunked_linear_cross_entropy_parity(tie_word_embeddings: bool) -> None:
         assert torch.allclose(out_chk.loss_mtp, l_mtp_ref, atol=1.0e-5, rtol=1.0e-5)
         assert torch.allclose(m_chk.lm_head.weight.grad, m_ref.lm_head.weight.grad, atol=1.0e-5, rtol=1.0e-5)
         assert torch.allclose(m_chk.tok_emb.weight.grad, m_ref.tok_emb.weight.grad, atol=1.0e-5, rtol=1.0e-5)
+
+
+def _all_gather_empty_shard_worker(rank: int, world_size: int, port: int, out_file: str) -> None:
+    from looped_tf.optim import _all_gather_1d_shards
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    try:
+        dev = torch.device("cpu")
+        shard = (
+            torch.tensor([1.0, 2.0], dtype=torch.bfloat16)
+            if rank == 0
+            else torch.empty(0, dtype=torch.bfloat16)
+        )
+        full_1, off_1, len_1, lens_1 = _all_gather_1d_shards(shard, device=dev)
+        full_2, off_2, len_2, lens_2 = _all_gather_1d_shards(shard, device=dev, cached_lens=lens_1)
+        assert lens_1 == [2, 0] and lens_2 == [2, 0]
+        assert full_1.dtype == torch.bfloat16 and full_2.dtype == torch.bfloat16
+        assert torch.equal(full_1, torch.tensor([1.0, 2.0], dtype=torch.bfloat16))
+        assert torch.equal(full_2, full_1)
+        assert (off_1, len_1) == (off_2, len_2)
+        if rank == 0:
+            torch.save({"ok": True, "lens": lens_1}, out_file)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_all_gather_1d_shards_empty_bf16_and_cached_lens(tmp_path: Path) -> None:
+    port = _find_free_port()
+    out_file = str(tmp_path / "ag_shards.pt")
+    ctx = mp.get_context("spawn")
+    procs = [
+        ctx.Process(target=_all_gather_empty_shard_worker, args=(r, 2, port, out_file))
+        for r in range(2)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join()
+    assert all(p.exitcode == 0 for p in procs), f"Worker failed: {[p.exitcode for p in procs]}"
+    res = torch.load(out_file, map_location="cpu", weights_only=False)
+    assert res["ok"] is True and res["lens"] == [2, 0]

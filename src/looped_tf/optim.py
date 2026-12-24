@@ -46,20 +46,27 @@ def _newton_schulz_5(grad: Tensor, steps: int = 5, eps: float = 1.0e-7) -> Tenso
     return x
 
 
-def _all_gather_1d_shards(local_shard: Tensor, device: torch.device) -> tuple[Tensor, int, int]:
+def _all_gather_1d_shards(
+    local_shard: Tensor,
+    device: torch.device,
+    cached_lens: list[int] | None = None,
+) -> tuple[Tensor, int, int, list[int]]:
     """Gather flattened 1D FSDP parameter shards across all ranks (including 0-numel shards).
 
-    Returns `(full_1d, local_offset, local_len)`.
+    Returns `(full_1d, local_offset, local_len, lens)`.
     """
     world_size = dist.get_world_size()
     rank = dist.get_rank()
     comm_device = torch.device("cpu") if dist.get_backend() == "gloo" else device
 
     local_len = int(local_shard.numel())
-    len_t = torch.tensor([local_len], dtype=torch.int64, device=comm_device)
-    lens_t = [torch.zeros_like(len_t) for _ in range(world_size)]
-    dist.all_gather(lens_t, len_t)
-    lens = [int(t.item()) for t in lens_t]
+    if cached_lens is not None:
+        lens = cached_lens
+    else:
+        len_t = torch.tensor([local_len], dtype=torch.int64, device=comm_device)
+        lens_t = [torch.zeros_like(len_t) for _ in range(world_size)]
+        dist.all_gather(lens_t, len_t)
+        lens = [int(t.item()) for t in lens_t]
     max_len = max(lens)
 
     buf = torch.zeros(max_len, dtype=local_shard.dtype, device=comm_device)
@@ -71,7 +78,7 @@ def _all_gather_1d_shards(local_shard: Tensor, device: torch.device) -> tuple[Te
     pieces = [g[:l] for g, l in zip(gathered, lens) if l > 0]
     full_1d = torch.cat(pieces, dim=0).to(device=device)
     offset = sum(lens[:rank])
-    return full_1d, offset, local_len
+    return full_1d, offset, local_len, lens
 
 
 class HybridMuonAdamW(torch.optim.Optimizer):
@@ -135,6 +142,7 @@ class HybridMuonAdamW(torch.optim.Optimizer):
             },
         ]
         super().__init__(param_groups, defaults={})
+        self._shard_lens_cache: dict[tuple[int, int], list[int]] = {}
 
     @torch.no_grad()
     def step(self, closure: Any = None) -> Any:
@@ -166,11 +174,18 @@ class HybridMuonAdamW(torch.optim.Optimizer):
             if p.grad is None and not is_fsdp_shard:
                 continue
 
+            world_key = (id(p), dist.get_world_size()) if is_fsdp_shard else None
+            comm_dtype = torch.bfloat16 if p.is_cuda else torch.float32
+
             # Ensure all ranks enter collective for FSDP shards even when numel() == 0.
             if p.numel() == 0:
                 if is_fsdp_shard:
-                    dummy = torch.empty(0, device=p.device, dtype=torch.float32)
-                    _all_gather_1d_shards(dummy, device=p.device)
+                    assert world_key is not None
+                    dummy = torch.empty(0, device=p.device, dtype=comm_dtype)
+                    _, _, _, lens = _all_gather_1d_shards(
+                        dummy, device=p.device, cached_lens=self._shard_lens_cache.get(world_key)
+                    )
+                    self._shard_lens_cache[world_key] = lens
                 continue
 
             assert p.grad is not None, "Expected gradient on non-empty Muon parameter"
@@ -187,8 +202,12 @@ class HybridMuonAdamW(torch.optim.Optimizer):
             scaled_lr = lr * lr_scale
 
             if is_fsdp_shard:
-                u_f32 = update.float()
-                full_1d, offset, local_len = _all_gather_1d_shards(u_f32, device=p.device)
+                assert world_key is not None
+                u_comm = update.to(dtype=comm_dtype)
+                full_1d, offset, local_len, lens = _all_gather_1d_shards(
+                    u_comm, device=p.device, cached_lens=self._shard_lens_cache.get(world_key)
+                )
+                self._shard_lens_cache[world_key] = lens
                 ortho_full = _newton_schulz_5(full_1d.view(rows, cols), steps=ns_steps)
                 ortho_local = ortho_full.reshape(-1)[offset : offset + local_len]
                 if wd != 0.0:
