@@ -1,6 +1,6 @@
 # Production ~1B unique-param config: 4-6-4, d_model=2304, FSDP + bf16 + SDPA
 model:
-  vocab_size: 32000
+  vocab_size: 50304
   d_model: 2304
   n_heads: 18
   n_kv_heads: 6
@@ -28,12 +28,14 @@ model:
   k_bptt: 8
   aux_depth_loss_weight: 0.1
   kv_cache_mode: "recycled"
+  halting_probe: "coda"
   halting_tau: 5.0e-4
   cdb_min_batch: 4
 
 train:
-  batch_size: 2
-  seq_len: 2048
+  micro_batch_size: 4
+  grad_accum: 24
+  seq_len: 4096
   lr: 1.5e-4
   min_lr_ratio: 0.1
   weight_decay: 0.1
@@ -41,7 +43,9 @@ train:
   beta2: 0.95
   optimizer: "muon"
   warmup_steps: 2000
-  max_steps: 100000
+  total_steps: 2527
+  data_dir: "data/pilot_mix_shards"
+  tokenizer: "hf:tokenizers/looped_50k/tokenizer.json"
   grad_clip: 1.0
   dtype: "bfloat16"
   distributed_strategy: "fsdp"

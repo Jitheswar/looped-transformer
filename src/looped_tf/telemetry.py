@@ -6,6 +6,7 @@ import contextlib
 import json
 import logging
 import math
+import os
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -334,8 +335,14 @@ class TelemetryLogger:
                 print(f"[WARN step {step:4d}] {w}")
         return record
 
+    def flush(self) -> None:
+        if self._fp is not None:
+            self._fp.flush()
+            os.fsync(self._fp.fileno())
+
     def close(self) -> None:
         if self._fp is not None:
+            self.flush()
             self._fp.close()
             self._fp = None
 

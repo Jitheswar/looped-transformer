@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 import shutil
+import signal
 from pathlib import Path
 from typing import Any
 
@@ -78,6 +80,14 @@ def _list_step_dirs(checkpoint_root: Path) -> list[Path]:
     return sorted(dirs, key=lambda p: int(p.name[len(_STEP_PREFIX) :]))
 
 
+def _is_valid_checkpoint_dir(path: Path) -> bool:
+    if not path.is_dir():
+        return False
+    if not (path / "trainer_state.pt").is_file():
+        return False
+    return (path / "dcp").is_dir() or (path / "model_optim.pt").is_file()
+
+
 def find_latest_checkpoint(checkpoint_root: str | Path) -> Path | None:
     """Resolve the newest valid `step_XXXXXXXX` checkpoint directory under `checkpoint_root`."""
     root = Path(checkpoint_root)
@@ -88,18 +98,20 @@ def find_latest_checkpoint(checkpoint_root: str | Path) -> Path | None:
         rel = latest_file.read_text(encoding="utf-8").strip()
         if rel:
             candidate = root / rel
-            if candidate.is_dir():
+            if _is_valid_checkpoint_dir(candidate):
                 return candidate
-    step_dirs = _list_step_dirs(root)
-    return step_dirs[-1] if step_dirs else None
+    for candidate in reversed(_list_step_dirs(root)):
+        if _is_valid_checkpoint_dir(candidate):
+            return candidate
+    return None
 
 
 def _resolve_checkpoint_dir(checkpoint_path: str | Path) -> Path:
     path = Path(checkpoint_path)
-    if (path / "trainer_state.pt").is_file():
+    if _is_valid_checkpoint_dir(path):
         return path
     latest = find_latest_checkpoint(path)
-    if latest is not None and (latest / "trainer_state.pt").is_file():
+    if latest is not None:
         return latest
     raise FileNotFoundError(f"No valid training checkpoint found at {checkpoint_path}")
 
@@ -130,16 +142,21 @@ def save_training_checkpoint(
     """
     is_dist, rank, world_size = _dist_info()
     root = Path(checkpoint_root)
-    ckpt_dir = root / f"{_STEP_PREFIX}{int(step):08d}"
+    step_name = f"{_STEP_PREFIX}{int(step):08d}"
+    ckpt_dir = root / step_name
+    tmp_dir = root / f".tmp_{step_name}"
 
     if rank == 0:
-        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        root.mkdir(parents=True, exist_ok=True)
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
     if is_dist:
         dist.barrier()
 
     if is_dist:
         msd, osd = get_state_dict(model, optimizer)
-        dcp.save({"model": msd, "optimizer": osd}, checkpoint_id=str(ckpt_dir / "dcp"))
+        dcp.save({"model": msd, "optimizer": osd}, checkpoint_id=str(tmp_dir / "dcp"))
         backend = "dcp"
     else:
         torch.save(
@@ -147,7 +164,7 @@ def save_training_checkpoint(
                 "model": model.state_dict(),
                 "optimizer": optimizer.state_dict(),
             },
-            ckpt_dir / "model_optim.pt",
+            tmp_dir / "model_optim.pt",
         )
         backend = "torch"
 
@@ -157,7 +174,7 @@ def save_training_checkpoint(
         "rng": capture_rng_state(extra_generators=extra_generators),
         "dataloader": dataloader.state_dict() if dataloader is not None else None,
     }
-    torch.save(rank_payload, ckpt_dir / f"rank_{rank}_state.pt")
+    torch.save(rank_payload, tmp_dir / f"rank_{rank}_state.pt")
 
     if rank == 0:
         trainer_state = {
@@ -166,8 +183,8 @@ def save_training_checkpoint(
             "world_size": world_size,
             "scheduler": scheduler.state_dict() if scheduler is not None else None,
         }
-        torch.save(trainer_state, ckpt_dir / "trainer_state.pt")
-        (ckpt_dir / "meta.json").write_text(
+        torch.save(trainer_state, tmp_dir / "trainer_state.pt")
+        (tmp_dir / "meta.json").write_text(
             json.dumps({"step": int(step), "backend": backend, "world_size": world_size}, indent=2),
             encoding="utf-8",
         )
@@ -176,7 +193,15 @@ def save_training_checkpoint(
         dist.barrier()
 
     if rank == 0:
-        (root / _LATEST_FILE).write_text(ckpt_dir.name + "\n", encoding="utf-8")
+        if ckpt_dir.exists():
+            shutil.rmtree(ckpt_dir)
+        os.replace(tmp_dir, ckpt_dir)
+        tmp_latest = root / f".{_LATEST_FILE}.tmp"
+        with tmp_latest.open("w", encoding="utf-8") as f:
+            f.write(ckpt_dir.name + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_latest, root / _LATEST_FILE)
         _prune_old_checkpoints(root, keep_last_n=keep_last_n)
 
     if is_dist:
@@ -235,3 +260,43 @@ def load_training_checkpoint(
         dist.barrier()
 
     return step
+
+
+class PreemptionSignalHandler:
+    """Signal-safe handler for graceful SIGTERM / SIGUSR1 preemption with distributed sync."""
+
+    def __init__(self) -> None:
+        self.preempted: bool = False
+        self.received_signal: int | None = None
+        self._prev_handlers: dict[int, Any] = {}
+
+    def _handle_signal(self, signum: int, _frame: Any) -> None:
+        self.preempted = True
+        self.received_signal = int(signum)
+
+    def __enter__(self) -> PreemptionSignalHandler:
+        sigs: list[int] = [signal.SIGTERM]
+        if hasattr(signal, "SIGUSR1"):
+            sigs.append(signal.SIGUSR1)
+        for sig in sigs:
+            self._prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, self._handle_signal)
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        for sig, prev in self._prev_handlers.items():
+            signal.signal(sig, prev)
+        self._prev_handlers.clear()
+
+    def check_preempted(self, is_dist: bool = False, device: torch.device | str = "cpu") -> bool:
+        """Return True across all ranks if any rank received a preemption signal."""
+        local_flag = 1 if self.preempted else 0
+        if is_dist and dist.is_available() and dist.is_initialized():
+            comm_dev = torch.device("cpu") if dist.get_backend() == "gloo" else torch.device(device)
+            flag_t = torch.tensor([local_flag], dtype=torch.int32, device=comm_dev)
+            dist.all_reduce(flag_t, op=dist.ReduceOp.MAX)
+            if int(flag_t.item()) > 0:
+                self.preempted = True
+                return True
+            return False
+        return bool(local_flag)

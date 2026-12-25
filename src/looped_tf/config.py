@@ -13,6 +13,7 @@ VALID_KV_CACHE_MODES = frozenset({"recycled", "copy_on_exit", "exact_depth"})
 VALID_STRATEGIES = frozenset({"single", "ddp", "fsdp"})
 VALID_DTYPES = frozenset({"float32", "bfloat16", "float16"})
 VALID_OPTIMIZERS = frozenset({"adamw", "muon"})
+VALID_HALTING_PROBES = frozenset({"coda", "logit_lens"})
 
 
 @dataclass
@@ -54,6 +55,7 @@ class LoopedTransformerConfig:
 
     # Inference & KV cache
     kv_cache_mode: str = "recycled"
+    halting_probe: str = "coda"
     halting_tau: float = 5.0e-4
     cdb_min_batch: int = 4
 
@@ -97,6 +99,11 @@ class LoopedTransformerConfig:
             raise ValueError(
                 f"kv_cache_mode must be one of {sorted(VALID_KV_CACHE_MODES)}, "
                 f"got {self.kv_cache_mode!r}"
+            )
+        if self.halting_probe not in VALID_HALTING_PROBES:
+            raise ValueError(
+                f"halting_probe must be one of {sorted(VALID_HALTING_PROBES)}, "
+                f"got {self.halting_probe!r}"
             )
         if self.halting_tau < 0.0:
             raise ValueError(f"halting_tau must be >= 0.0, got {self.halting_tau}")
@@ -176,6 +183,7 @@ class TrainConfig:
     """Training hyperparameters loaded alongside LoopedTransformerConfig."""
 
     batch_size: int = 4
+    grad_accum: int = 1
     seq_len: int = 128
     lr: float = 3.0e-4
     weight_decay: float = 0.01
@@ -190,6 +198,7 @@ class TrainConfig:
     compile_model: bool = False
     compile_mode: str = "default"
     data_dir: str | None = None
+    tokenizer: str | None = None
     eval_interval: int = 0
     eval_batches: int = 4
     eval_depths: list[int] = field(default_factory=lambda: [4, 8, 16, 32])
@@ -210,6 +219,8 @@ class TrainConfig:
     def __post_init__(self) -> None:
         if self.batch_size < 1:
             raise ValueError(f"batch_size must be >= 1, got {self.batch_size}")
+        if self.grad_accum < 1:
+            raise ValueError(f"grad_accum must be >= 1, got {self.grad_accum}")
         if self.seq_len < 1:
             raise ValueError(f"seq_len must be >= 1, got {self.seq_len}")
         if self.lr <= 0:
@@ -250,10 +261,33 @@ class TrainConfig:
                 f"core_norm_post_lr_mult must be > 0, got {self.core_norm_post_lr_mult}"
             )
 
+    @property
+    def micro_batch_size(self) -> int:
+        return self.batch_size
+
+    @micro_batch_size.setter
+    def micro_batch_size(self, value: int) -> None:
+        if value < 1:
+            raise ValueError(f"micro_batch_size must be >= 1, got {value}")
+        self.batch_size = int(value)
+
+    @property
+    def total_steps(self) -> int:
+        return self.max_steps
+
+    @total_steps.setter
+    def total_steps(self, value: int) -> None:
+        self.max_steps = int(value)
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> TrainConfig:
+        mapped = dict(data)
+        if "micro_batch_size" in mapped and "batch_size" not in mapped:
+            mapped["batch_size"] = mapped["micro_batch_size"]
+        if "total_steps" in mapped and "max_steps" not in mapped:
+            mapped["max_steps"] = mapped["total_steps"]
         valid_names = {f.name for f in fields(cls)}
-        filtered = {k: v for k, v in data.items() if k in valid_names}
+        filtered = {k: v for k, v in mapped.items() if k in valid_names}
         return cls(**filtered)
 
 

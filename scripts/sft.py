@@ -29,6 +29,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from looped_tf.chat_template import IGNORE_INDEX
 from looped_tf.checkpoint import (
+    PreemptionSignalHandler,
     find_latest_checkpoint,
     load_training_checkpoint,
     save_training_checkpoint,
@@ -178,6 +179,7 @@ def _write_jsonl(fp: Any | None, record: dict[str, Any]) -> None:
     if fp is not None:
         fp.write(json.dumps(record) + "\n")
         fp.flush()
+        os.fsync(fp.fileno())
 
 
 @torch.no_grad()
@@ -274,7 +276,9 @@ def run_sft(
     torch.manual_seed(sft_cfg.seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(sft_cfg.seed)
-        torch.cuda.reset_peak_memory_stats(device)
+        if device.type == "cuda":
+            torch.cuda.set_device(device)
+            torch.cuda.reset_peak_memory_stats(device)
 
     tokenizer = tokenizer_override or LoopedTokenizer(sft_cfg.tokenizer)
 
@@ -385,21 +389,38 @@ def run_sft(
 
     start_step = 0
     if resume_from:
-        resume_target = (
-            find_latest_checkpoint(ckpt_root) if resume_from == "latest" else Path(resume_from)
-        )
-        if resume_target is None:
-            raise FileNotFoundError(f"No resumable checkpoint found under {ckpt_root}")
-        start_step = load_training_checkpoint(
-            checkpoint_path=resume_target,
-            model=model,
-            optimizer=optimizer,
-            scheduler=scheduler,
-            dataloader=train_loader,
-            extra_generators=extra_gens,
-        )
-        if is_main:
-            print(f"Resumed SFT from {resume_target} at step {start_step}")
+        resume_target: Path | None = None
+        if resume_from == "auto":
+            found_str = ""
+            if is_main:
+                found = find_latest_checkpoint(ckpt_root)
+                found_str = str(found) if found is not None else ""
+            if is_dist:
+                holder = [found_str]
+                dist.broadcast_object_list(holder, src=0)
+                found_str = holder[0]
+            if found_str:
+                resume_target = Path(found_str)
+            elif is_main:
+                print(f"No valid SFT checkpoint under {ckpt_root}; starting fresh from step 0.")
+        elif resume_from == "latest":
+            resume_target = find_latest_checkpoint(ckpt_root)
+            if resume_target is None:
+                raise FileNotFoundError(f"No resumable checkpoint found under {ckpt_root}")
+        else:
+            resume_target = Path(resume_from)
+
+        if resume_target is not None:
+            start_step = load_training_checkpoint(
+                checkpoint_path=resume_target,
+                model=model,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                dataloader=train_loader,
+                extra_generators=extra_gens,
+            )
+            if is_main:
+                print(f"Resumed SFT from {resume_target} at step {start_step}")
 
     if is_main:
         print(
@@ -411,132 +432,146 @@ def run_sft(
             f"mean={model_cfg.r_mean} k_bptt={model_cfg.k_bptt} | compile={sft_cfg.compile_model}"
         )
 
+    preempted_stop = False
     metrics_fp = (out_dir / "metrics.jsonl").open("a", encoding="utf-8") if is_main else None
     try:
-        model.train()
-        t_log = time.perf_counter()
-        tokens_since_log = 0
-        last_saved_step: int | None = None
-        final_step = start_step
-        eval_depth = max(model_cfg.r_min, min(model_cfg.r_max, int(round(model_cfg.r_mean))))
+        with PreemptionSignalHandler() as preemption:
+            model.train()
+            t_log = time.perf_counter()
+            tokens_since_log = 0
+            last_saved_step: int | None = None
+            final_step = start_step
+            eval_depth = max(model_cfg.r_min, min(model_cfg.r_max, int(round(model_cfg.r_mean))))
 
-        for step in range(start_step, sft_cfg.max_steps):
-            current_lr = float(optimizer.param_groups[0]["lr"])
-            input_ids, labels = train_loader.next_batch(device=device)
-            asst_frac = float((labels != IGNORE_INDEX).sum().item()) / float(labels.numel())
+            for step in range(start_step, sft_cfg.max_steps):
+                current_lr = float(optimizer.param_groups[0]["lr"])
+                input_ids, labels = train_loader.next_batch(device=device)
+                asst_frac = float((labels != IGNORE_INDEX).sum().item()) / float(labels.numel())
 
-            r, aux_j = sample_depth_distributed(
-                config=model_cfg,
-                generator=depth_gen,
-                device=device,
-            )
-
-            optimizer.zero_grad(set_to_none=True)
-            with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
-                step_out = tbptt_forward_and_loss(
-                    model=model,  # type: ignore[arg-type]
-                    input_ids=input_ids,
-                    labels=labels,
+                r, aux_j = sample_depth_distributed(
                     config=model_cfg,
-                    num_steps=r,
-                    aux_step_idx=aux_j,
-                    k_bptt=model_cfg.k_bptt,
-                )
-
-            step_out.loss.backward()
-            if strategy == "fsdp":
-                assert isinstance(model, FSDP)
-                grad_norm_t = model.clip_grad_norm_(sft_cfg.grad_clip)
-            else:
-                grad_norm_t = torch.nn.utils.clip_grad_norm_(
-                    base_model.parameters(), sft_cfg.grad_clip
-                )
-            grad_norm = float(grad_norm_t.item()) if torch.is_tensor(grad_norm_t) else float(grad_norm_t)
-
-            optimizer.step()
-            scheduler.step()
-
-            tokens_since_log += sft_cfg.batch_size * sft_cfg.seq_len * world_size
-            next_step = step + 1
-            final_step = next_step
-
-            should_log = (
-                next_step % sft_cfg.log_interval == 0
-                or step == start_step
-                or next_step == sft_cfg.max_steps
-            )
-            if should_log:
-                if device.type == "cuda":
-                    torch.cuda.synchronize(device)
-                elapsed = max(1e-6, time.perf_counter() - t_log)
-                tok_s = tokens_since_log / elapsed
-                peak_mb = _peak_vram_mb(device)
-                record = {
-                    "type": "train",
-                    "step": int(next_step),
-                    "r": int(r),
-                    "train_loss": float(step_out.loss.item()),
-                    "loss_main": float(step_out.loss_main.item()),
-                    "loss_aux": float(step_out.loss_aux.item()) if step_out.loss_aux is not None else None,
-                    "loss_mtp": float(step_out.loss_mtp.item()) if step_out.loss_mtp is not None else None,
-                    "assistant_token_fraction": float(asst_frac),
-                    "lr": float(current_lr),
-                    "grad_norm": float(grad_norm),
-                    "tok/s": float(tok_s),
-                    "peak_vram_mb": float(peak_mb),
-                }
-                if is_main:
-                    _write_jsonl(metrics_fp, record)
-                    print(
-                        f"sft {next_step:4d}/{sft_cfg.max_steps} | r={r:2d} | "
-                        f"loss={record['train_loss']:.4f} (main={record['loss_main']:.4f}) | "
-                        f"asst={asst_frac:.3f} | gnorm={grad_norm:.3f} | lr={current_lr:.2e} | "
-                        f"{tok_s:,.0f} tok/s | vram={peak_mb:.0f}MB"
-                    )
-                t_log = time.perf_counter()
-                tokens_since_log = 0
-
-            if sft_cfg.eval_interval > 0 and val_batches and next_step % sft_cfg.eval_interval == 0:
-                eval_metrics = evaluate_sft_loss(
-                    model=model,
-                    val_batches=val_batches,
-                    num_steps=eval_depth,
+                    generator=depth_gen,
                     device=device,
-                    amp_dtype=amp_dtype,
-                    use_amp=use_amp,
-                    world_size=world_size,
-                    seed=sft_cfg.seed + 5000,
                 )
-                if is_main:
-                    _write_jsonl(metrics_fp, {"type": "eval", "step": int(next_step), **eval_metrics})
-                    print(
-                        f"[sft eval step {next_step:4d}] val_loss={eval_metrics['val_loss']:.4f} | "
-                        f"val_asst={eval_metrics['val_assistant_token_fraction']:.3f} | "
-                        f"vram={eval_metrics['peak_vram_mb']:.0f}MB"
-                    )
-                t_log = time.perf_counter()
 
-            if sft_cfg.checkpoint_interval > 0 and next_step % sft_cfg.checkpoint_interval == 0:
-                saved = save_training_checkpoint(
-                    checkpoint_root=ckpt_root,
-                    step=next_step,
-                    model=model,
-                    optimizer=optimizer,
-                    scheduler=scheduler,
-                    dataloader=train_loader,
-                    extra_generators=extra_gens,
-                    keep_last_n=sft_cfg.keep_last_n,
+                optimizer.zero_grad(set_to_none=True)
+                with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
+                    step_out = tbptt_forward_and_loss(
+                        model=model,  # type: ignore[arg-type]
+                        input_ids=input_ids,
+                        labels=labels,
+                        config=model_cfg,
+                        num_steps=r,
+                        aux_step_idx=aux_j,
+                        k_bptt=model_cfg.k_bptt,
+                    )
+
+                step_out.loss.backward()
+                if strategy == "fsdp":
+                    assert isinstance(model, FSDP)
+                    grad_norm_t = model.clip_grad_norm_(sft_cfg.grad_clip)
+                else:
+                    grad_norm_t = torch.nn.utils.clip_grad_norm_(
+                        base_model.parameters(), sft_cfg.grad_clip
+                    )
+                grad_norm = float(grad_norm_t.item()) if torch.is_tensor(grad_norm_t) else float(grad_norm_t)
+
+                optimizer.step()
+                scheduler.step()
+
+                tokens_since_log += sft_cfg.batch_size * sft_cfg.seq_len * world_size
+                next_step = step + 1
+                final_step = next_step
+
+                should_log = (
+                    next_step % sft_cfg.log_interval == 0
+                    or step == start_step
+                    or next_step == sft_cfg.max_steps
                 )
-                if is_main:
-                    print(f"Saved resumable SFT checkpoint to {saved}")
-                last_saved_step = next_step
-                t_log = time.perf_counter()
+                preempted_now = preemption.check_preempted(is_dist=is_dist, device=device)
+                if should_log or preempted_now:
+                    if device.type == "cuda":
+                        torch.cuda.synchronize(device)
+                    elapsed = max(1e-6, time.perf_counter() - t_log)
+                    tok_s = tokens_since_log / elapsed
+                    peak_mb = _peak_vram_mb(device)
+                    record = {
+                        "type": "train",
+                        "step": int(next_step),
+                        "r": int(r),
+                        "train_loss": float(step_out.loss.item()),
+                        "loss_main": float(step_out.loss_main.item()),
+                        "loss_aux": float(step_out.loss_aux.item()) if step_out.loss_aux is not None else None,
+                        "loss_mtp": float(step_out.loss_mtp.item()) if step_out.loss_mtp is not None else None,
+                        "assistant_token_fraction": float(asst_frac),
+                        "lr": float(current_lr),
+                        "grad_norm": float(grad_norm),
+                        "tok/s": float(tok_s),
+                        "peak_vram_mb": float(peak_mb),
+                    }
+                    if is_main:
+                        _write_jsonl(metrics_fp, record)
+                        print(
+                            f"sft {next_step:4d}/{sft_cfg.max_steps} | r={r:2d} | "
+                            f"loss={record['train_loss']:.4f} (main={record['loss_main']:.4f}) | "
+                            f"asst={asst_frac:.3f} | gnorm={grad_norm:.3f} | lr={current_lr:.2e} | "
+                            f"{tok_s:,.0f} tok/s | vram={peak_mb:.0f}MB"
+                        )
+                    t_log = time.perf_counter()
+                    tokens_since_log = 0
+
+                if preempted_now:
+                    if is_main:
+                        print(
+                            f"[sft preemption] Received signal {preemption.received_signal}; "
+                            f"stopping cleanly after step {next_step}."
+                        )
+                    preempted_stop = True
+                    break
+
+                if sft_cfg.eval_interval > 0 and val_batches and next_step % sft_cfg.eval_interval == 0:
+                    eval_metrics = evaluate_sft_loss(
+                        model=model,
+                        val_batches=val_batches,
+                        num_steps=eval_depth,
+                        device=device,
+                        amp_dtype=amp_dtype,
+                        use_amp=use_amp,
+                        world_size=world_size,
+                        seed=sft_cfg.seed + 5000,
+                    )
+                    if is_main:
+                        _write_jsonl(metrics_fp, {"type": "eval", "step": int(next_step), **eval_metrics})
+                        print(
+                            f"[sft eval step {next_step:4d}] val_loss={eval_metrics['val_loss']:.4f} | "
+                            f"val_asst={eval_metrics['val_assistant_token_fraction']:.3f} | "
+                            f"vram={eval_metrics['peak_vram_mb']:.0f}MB"
+                        )
+                    t_log = time.perf_counter()
+
+                if sft_cfg.checkpoint_interval > 0 and next_step % sft_cfg.checkpoint_interval == 0:
+                    saved = save_training_checkpoint(
+                        checkpoint_root=ckpt_root,
+                        step=next_step,
+                        model=model,
+                        optimizer=optimizer,
+                        scheduler=scheduler,
+                        dataloader=train_loader,
+                        extra_generators=extra_gens,
+                        keep_last_n=sft_cfg.keep_last_n,
+                    )
+                    if is_main:
+                        print(f"Saved resumable SFT checkpoint to {saved}")
+                    last_saved_step = next_step
+                    t_log = time.perf_counter()
     finally:
         if metrics_fp is not None:
+            metrics_fp.flush()
+            os.fsync(metrics_fp.fileno())
             metrics_fp.close()
 
     if final_step > start_step and last_saved_step != final_step:
-        save_training_checkpoint(
+        saved = save_training_checkpoint(
             checkpoint_root=ckpt_root,
             step=final_step,
             model=model,
@@ -546,32 +581,36 @@ def run_sft(
             extra_generators=extra_gens,
             keep_last_n=sft_cfg.keep_last_n,
         )
-
-    tokenizer_meta = {
-        "tokenizer_spec": tokenizer.spec,
-        "vocab_size": tokenizer.vocab_size,
-        "eos_id": tokenizer.eos_id,
-        "pad_id": tokenizer.pad_id,
-    }
-    if strategy == "fsdp":
-        assert isinstance(model, FSDP)
-        full_cfg = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
-        with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, full_cfg):
-            full_sd = model.state_dict()
         if is_main:
-            base_model.save_pretrained(out_dir, state_dict=full_sd)
+            label = "preemption" if preempted_stop else "final"
+            print(f"Saved {label} resumable SFT checkpoint to {saved}")
+
+    if not preempted_stop:
+        tokenizer_meta = {
+            "tokenizer_spec": tokenizer.spec,
+            "vocab_size": tokenizer.vocab_size,
+            "eos_id": tokenizer.eos_id,
+            "pad_id": tokenizer.pad_id,
+        }
+        if strategy == "fsdp":
+            assert isinstance(model, FSDP)
+            full_cfg = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
+            with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, full_cfg):
+                full_sd = model.state_dict()
+            if is_main:
+                base_model.save_pretrained(out_dir, state_dict=full_sd)
+                (out_dir / "tokenizer_spec.json").write_text(
+                    json.dumps(tokenizer_meta, indent=2), encoding="utf-8"
+                )
+                print(f"Saved FSDP SFT checkpoint to {out_dir}")
+        elif is_main:
+            target = model.module if isinstance(model, DDP) else model
+            assert isinstance(target, PreludeCoreCodaLM)
+            target.save_pretrained(out_dir)
             (out_dir / "tokenizer_spec.json").write_text(
                 json.dumps(tokenizer_meta, indent=2), encoding="utf-8"
             )
-            print(f"Saved FSDP SFT checkpoint to {out_dir}")
-    elif is_main:
-        target = model.module if isinstance(model, DDP) else model
-        assert isinstance(target, PreludeCoreCodaLM)
-        target.save_pretrained(out_dir)
-        (out_dir / "tokenizer_spec.json").write_text(
-            json.dumps(tokenizer_meta, indent=2), encoding="utf-8"
-        )
-        print(f"Saved SFT checkpoint to {out_dir}")
+            print(f"Saved SFT checkpoint to {out_dir}")
 
     if is_dist:
         dist.barrier()

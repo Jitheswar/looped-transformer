@@ -20,6 +20,7 @@ from .chat_template import (
     pack_chat_examples,
 )
 from .checkpoint import (
+    PreemptionSignalHandler,
     capture_rng_state,
     find_latest_checkpoint,
     load_training_checkpoint,
@@ -80,6 +81,7 @@ __all__ = [
     "MemmapShardDataset",
     "ModelOutput",
     "PAD_TOKEN",
+    "PreemptionSignalHandler",
     "PreludeCoreCodaLM",
     "RMSNorm",
     "RecycledFinalStateCache",

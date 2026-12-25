@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import math
 import os
 import time
@@ -20,6 +21,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from looped_tf import (
     LoopedTransformerConfig,
     MemmapShardDataset,
+    PreemptionSignalHandler,
     PreludeCoreCodaLM,
     TelemetryLogger,
     TrainConfig,
@@ -269,34 +271,55 @@ def run_training(
 
     start_step = 0
     if resume_from:
-        resume_target: Path | None
-        if resume_from == "latest":
+        resume_target: Path | None = None
+        if resume_from == "auto":
+            found_str = ""
+            if is_main:
+                found = find_latest_checkpoint(ckpt_root)
+                found_str = str(found) if found is not None else ""
+            if is_dist:
+                holder = [found_str]
+                dist.broadcast_object_list(holder, src=0)
+                found_str = holder[0]
+            if found_str:
+                resume_target = Path(found_str)
+            elif is_main:
+                print(f"No valid checkpoint under {ckpt_root}; starting fresh from step 0.")
+        elif resume_from == "latest":
             resume_target = find_latest_checkpoint(ckpt_root)
             if resume_target is None:
                 raise FileNotFoundError(f"No resumable checkpoint found under {ckpt_root}")
         else:
             resume_target = Path(resume_from)
-        start_step = load_training_checkpoint(
-            checkpoint_path=resume_target,
-            model=model,
-            optimizer=optimizer,
-            scheduler=scheduler,
-            dataloader=train_loader,
-            extra_generators=extra_gens,
-        )
-        if is_main:
-            print(f"Resumed training from {resume_target} at step {start_step}")
 
+        if resume_target is not None:
+            start_step = load_training_checkpoint(
+                checkpoint_path=resume_target,
+                model=model,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                dataloader=train_loader,
+                extra_generators=extra_gens,
+            )
+            if is_main:
+                print(f"Resumed training from {resume_target} at step {start_step}")
+
+    grad_accum = max(1, int(train_cfg.grad_accum))
     if is_main:
         print(
             f"Training PreludeCoreCodaLM ({model_cfg.prelude_layers}-{model_cfg.core_layers}-"
             f"{model_cfg.coda_layers}, D={model_cfg.d_model}, params={base_model.num_parameters():,}) "
             f"| strategy={strategy} | world_size={world_size} | device={device} | dtype={amp_dtype} "
+            f"| mb={train_cfg.batch_size} ga={grad_accum} seq={train_cfg.seq_len} "
             f"| k_bptt={model_cfg.k_bptt} | aux_w={model_cfg.aux_depth_loss_weight} "
             f"| compile={train_cfg.compile_model} | start_step={start_step}"
         )
 
-    with TelemetryLogger(out_dir, is_main=is_main, hooks=telemetry_hooks, console=True) as telemetry:
+    preempted_stop = False
+    with (
+        PreemptionSignalHandler() as preemption,
+        TelemetryLogger(out_dir, is_main=is_main, hooks=telemetry_hooks, console=True) as telemetry,
+    ):
         model.train()
         t_log = time.perf_counter()
         tokens_since_log = 0
@@ -306,39 +329,67 @@ def run_training(
 
         for step in range(start_step, train_cfg.max_steps):
             current_lr = float(optimizer.param_groups[0]["lr"])
+            optimizer.zero_grad(set_to_none=True)
 
-            if train_loader is not None:
-                input_ids, labels = train_loader.next_batch(device=device)
-            else:
-                input_ids, labels = _make_synthetic_batch(
+            loss_val_acc = 0.0
+            loss_main_acc = 0.0
+            loss_aux_acc = 0.0
+            has_aux_any = False
+            last_r = 0
+
+            for micro_idx in range(grad_accum):
+                if train_loader is not None:
+                    input_ids, labels = train_loader.next_batch(device=device)
+                else:
+                    input_ids, labels = _make_synthetic_batch(
+                        batch_size=train_cfg.batch_size,
+                        seq_len=train_cfg.seq_len,
+                        vocab_size=model_cfg.vocab_size,
+                        device=device,
+                        generator=data_gen,
+                        data_tokens=data_tokens,
+                    )
+
+                # Sample (r, aux_j) on rank 0 and broadcast to all ranks BEFORE forward pass.
+                r, aux_j = sample_depth_distributed(
+                    config=model_cfg,
+                    generator=depth_gen,
+                    device=device,
+                )
+                last_r = r
+
+                use_no_sync = strategy in ("ddp", "fsdp") and micro_idx < grad_accum - 1
+                sync_ctx = model.no_sync() if use_no_sync else contextlib.nullcontext()
+                with sync_ctx:
+                    with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
+                        step_out = tbptt_forward_and_loss(
+                            model=model,  # type: ignore[arg-type]
+                            input_ids=input_ids,
+                            labels=labels,
+                            config=model_cfg,
+                            num_steps=r,
+                            aux_step_idx=aux_j,
+                            k_bptt=model_cfg.k_bptt,
+                        )
+                    bwd_loss = step_out.loss if grad_accum == 1 else (step_out.loss / grad_accum)
+                    bwd_loss.backward()
+
+                loss_val_acc += float(step_out.loss.item())
+                loss_main_acc += float(step_out.loss_main.item())
+                if step_out.loss_aux is not None:
+                    loss_aux_acc += float(step_out.loss_aux.item())
+                    has_aux_any = True
+
+                tokens_since_log += train_cfg.batch_size * train_cfg.seq_len * world_size
+                flops_since_log += estimate_tbptt_step_flops(
+                    model=base_model,
                     batch_size=train_cfg.batch_size,
                     seq_len=train_cfg.seq_len,
-                    vocab_size=model_cfg.vocab_size,
-                    device=device,
-                    generator=data_gen,
-                    data_tokens=data_tokens,
-                )
-
-            # Sample (r, aux_j) on rank 0 and broadcast to all ranks BEFORE forward pass.
-            r, aux_j = sample_depth_distributed(
-                config=model_cfg,
-                generator=depth_gen,
-                device=device,
-            )
-
-            optimizer.zero_grad(set_to_none=True)
-            with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
-                step_out = tbptt_forward_and_loss(
-                    model=model,  # type: ignore[arg-type]
-                    input_ids=input_ids,
-                    labels=labels,
-                    config=model_cfg,
                     num_steps=r,
-                    aux_step_idx=aux_j,
                     k_bptt=model_cfg.k_bptt,
-                )
+                    has_aux=step_out.loss_aux is not None,
+                ) * world_size
 
-            step_out.loss.backward()
             if strategy == "fsdp":
                 assert isinstance(model, FSDP)
                 grad_norm_t = model.clip_grad_norm_(train_cfg.grad_clip)
@@ -351,15 +402,9 @@ def run_training(
             optimizer.step()
             scheduler.step()
 
-            tokens_since_log += train_cfg.batch_size * train_cfg.seq_len * world_size
-            flops_since_log += estimate_tbptt_step_flops(
-                model=base_model,
-                batch_size=train_cfg.batch_size,
-                seq_len=train_cfg.seq_len,
-                num_steps=r,
-                k_bptt=model_cfg.k_bptt,
-                has_aux=step_out.loss_aux is not None,
-            ) * world_size
+            avg_loss = loss_val_acc / grad_accum
+            avg_loss_main = loss_main_acc / grad_accum
+            avg_loss_aux = (loss_aux_acc / grad_accum) if has_aux_any else None
 
             next_step = step + 1
             final_step = next_step
@@ -368,7 +413,9 @@ def run_training(
                 or step == 0
                 or next_step == train_cfg.max_steps
             )
-            if should_log:
+            preempted_now = preemption.check_preempted(is_dist=is_dist, device=device)
+
+            if should_log or preempted_now:
                 if device.type == "cuda":
                     torch.cuda.synchronize(device)
                 elapsed = max(1e-6, time.perf_counter() - t_log)
@@ -378,10 +425,10 @@ def run_training(
                 if is_main:
                     telemetry.log_train_step(
                         step=next_step,
-                        loss=float(step_out.loss.item()),
-                        loss_main=float(step_out.loss_main.item()),
-                        loss_aux=float(step_out.loss_aux.item()) if step_out.loss_aux is not None else None,
-                        r=r,
+                        loss=avg_loss,
+                        loss_main=avg_loss_main,
+                        loss_aux=avg_loss_aux,
+                        r=last_r,
                         lr=current_lr,
                         grad_norm=grad_norm,
                         tokens_per_sec=tok_s,
@@ -391,6 +438,16 @@ def run_training(
                 t_log = time.perf_counter()
                 tokens_since_log = 0
                 flops_since_log = 0
+
+            if preempted_now:
+                if is_main:
+                    telemetry.flush()
+                    print(
+                        f"[preemption] Received signal {preemption.received_signal}; "
+                        f"stopping cleanly after step {next_step}."
+                    )
+                preempted_stop = True
+                break
 
             if train_cfg.eval_interval > 0 and next_step % train_cfg.eval_interval == 0:
                 eval_metrics = evaluate_contraction_and_depths(
@@ -436,22 +493,24 @@ def run_training(
             keep_last_n=train_cfg.keep_last_n,
         )
         if is_main:
-            print(f"Saved final resumable checkpoint to {saved_ckpt}")
+            label = "preemption" if preempted_stop else "final"
+            print(f"Saved {label} resumable checkpoint to {saved_ckpt}")
 
-    # Save inference checkpoint in safetensors format + config.json with required keys.
-    if strategy == "fsdp":
-        assert isinstance(model, FSDP)
-        full_cfg = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
-        with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, full_cfg):
-            full_sd = model.state_dict()
-        if is_main:
-            base_model.save_pretrained(out_dir, state_dict=full_sd)
-            print(f"Saved FSDP checkpoint to {out_dir}")
-    elif is_main:
-        target = model.module if isinstance(model, DDP) else model
-        assert isinstance(target, PreludeCoreCodaLM)
-        target.save_pretrained(out_dir)
-        print(f"Saved checkpoint to {out_dir}")
+    # Save inference checkpoint only on normal completion (skip slow full offload on preemption).
+    if not preempted_stop:
+        if strategy == "fsdp":
+            assert isinstance(model, FSDP)
+            full_cfg = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
+            with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, full_cfg):
+                full_sd = model.state_dict()
+            if is_main:
+                base_model.save_pretrained(out_dir, state_dict=full_sd)
+                print(f"Saved FSDP checkpoint to {out_dir}")
+        elif is_main:
+            target = model.module if isinstance(model, DDP) else model
+            assert isinstance(target, PreludeCoreCodaLM)
+            target.save_pretrained(out_dir)
+            print(f"Saved checkpoint to {out_dir}")
 
     if is_dist:
         dist.barrier()
@@ -464,8 +523,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Train Prelude-Core-Coda Looped Transformer.")
     parser.add_argument("--config", type=str, required=True, help="Path to YAML config file.")
     parser.add_argument("--output-dir", type=str, default="checkpoints/run")
-    parser.add_argument("--max-steps", type=int, default=None)
-    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--max-steps", "--total-steps", dest="max_steps", type=int, default=None)
+    parser.add_argument("--batch-size", "--micro-batch-size", dest="batch_size", type=int, default=None)
+    parser.add_argument("--grad-accum", type=int, default=None)
     parser.add_argument("--seq-len", type=int, default=None)
     parser.add_argument(
         "--strategy",
@@ -491,7 +551,7 @@ def main() -> None:
         "--resume",
         type=str,
         default=None,
-        help="Path to resumable checkpoint dir or 'latest'.",
+        help="Path to resumable checkpoint dir, 'latest', or 'auto' (resume if present else start fresh).",
     )
     args = parser.parse_args()
 
@@ -500,6 +560,8 @@ def main() -> None:
         train_cfg.max_steps = args.max_steps
     if args.batch_size is not None:
         train_cfg.batch_size = args.batch_size
+    if args.grad_accum is not None:
+        train_cfg.grad_accum = args.grad_accum
     if args.seq_len is not None:
         train_cfg.seq_len = args.seq_len
     if args.strategy is not None:

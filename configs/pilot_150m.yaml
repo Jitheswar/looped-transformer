@@ -28,11 +28,13 @@ model:
   k_bptt: 8
   aux_depth_loss_weight: 0.1
   kv_cache_mode: "recycled"
+  halting_probe: "coda"
   halting_tau: 5.0e-4
   cdb_min_batch: 4
 
 train:
-  batch_size: 8
+  micro_batch_size: 32
+  grad_accum: 3
   seq_len: 2048
   lr: 3.0e-4
   min_lr_ratio: 0.1
@@ -41,7 +43,9 @@ train:
   beta2: 0.95
   optimizer: "muon"
   warmup_steps: 2000
-  max_steps: 50000
+  total_steps: 5053
+  data_dir: "data/pilot_mix_shards"
+  tokenizer: "hf:tokenizers/looped_50k/tokenizer.json"
   grad_clip: 1.0
   dtype: "bfloat16"
   distributed_strategy: "fsdp"
