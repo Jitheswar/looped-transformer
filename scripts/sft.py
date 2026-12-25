@@ -624,6 +624,8 @@ def run_sft(
             "vocab_size": tokenizer.vocab_size,
             "eos_id": tokenizer.eos_id,
             "pad_id": tokenizer.pad_id,
+            "im_end_id": tokenizer.im_end_id,
+            "stop_token_ids": list(tokenizer.stop_token_ids),
         }
         if strategy == "fsdp":
             assert isinstance(model, FSDP)

@@ -25,8 +25,8 @@ else
     PYTHON_BIN="$(command -v python3)"
 fi
 
-echo "[verify_multigpu_fsdp] Detected ${GPU_COUNT} GPUs. Running 2-GPU FSDP + DCP pytest..."
-"${TORCHRUN}" --standalone --nproc_per_node=2 -m pytest tests/test_checkpoint_resume.py -k fsdp
+echo "[verify_multigpu_fsdp] Detected ${GPU_COUNT} GPUs. Running 2-GPU FSDP + DCP (AdamW & Muon) pytest..."
+"${TORCHRUN}" --standalone --nproc_per_node=2 -m pytest tests/test_checkpoint_resume.py -k test_fsdp_dcp_checkpoint_resume
 
 SMOKE_DIR="$(mktemp -d -t pilot_fsdp_smoke_XXXXXX)"
 cleanup() {

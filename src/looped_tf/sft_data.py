@@ -118,13 +118,19 @@ def _parse_hf_spec(spec: str) -> tuple[str, str | None, str]:
 def _split_inline_think(content: str) -> tuple[str | None, str]:
     """Extract optional ``<think>...</think>`` or ``<|think|>...<|/think|>`` block."""
     for open_tag, close_tag in (("<|think|>", "<|/think|>"), ("<think>", "</think>")):
-        if open_tag in content and close_tag in content:
-            before, after_open = content.split(open_tag, 1)
-            think_part, rest = after_open.split(close_tag, 1)
-            thinking = think_part.strip()
-            answer = (before.strip() + "\n" + rest.strip()).strip() if before.strip() else rest.strip()
-            if thinking:
-                return thinking, answer
+        open_idx = content.find(open_tag)
+        if open_idx == -1:
+            continue
+        close_idx = content.find(close_tag, open_idx + len(open_tag))
+        if close_idx == -1:
+            continue
+        before = content[:open_idx]
+        think_part = content[open_idx + len(open_tag) : close_idx]
+        rest = content[close_idx + len(close_tag) :]
+        thinking = think_part.strip()
+        answer = (before.strip() + "\n" + rest.strip()).strip() if before.strip() else rest.strip()
+        if thinking:
+            return thinking, answer
     return None, content
 
 
@@ -288,7 +294,9 @@ def iter_weighted_chat_mixture(
     if world_size < 1:
         raise ValueError(f"world_size must be >= 1, got {world_size}")
 
-    rng = random.Random(seed + rank * 1000)
+    # Every rank must draw the identical global mixture stream so `global_idx % world_size`
+    # forms an exact partition with zero duplicates and zero skipped examples.
+    rng = random.Random(seed)
     total_w = sum(s.weight for s in specs)
     weights = [s.weight / total_w for s in specs]
     iters: list[Iterator[list[dict[str, str]]] | None] = [
@@ -422,6 +430,16 @@ class SFTBatchLoader:
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
+        if "seed" in state and int(state["seed"]) != self.seed:
+            raise ValueError(
+                f"SFT resume seed mismatch: checkpoint has seed={state['seed']!r}, "
+                f"current config has seed={self.seed!r}. Use the matching --seed or start fresh."
+            )
+        if "packing" in state and bool(state["packing"]) != self.packing:
+            raise ValueError(
+                f"SFT resume packing mismatch: checkpoint has packing={state['packing']!r}, "
+                f"current config has packing={self.packing!r}. Use the matching packing setting or start fresh."
+            )
         target_batches = int(state.get("batches_emitted", 0))
         self.batches_emitted = 0
         self.examples_consumed = 0

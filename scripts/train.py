@@ -7,6 +7,8 @@ import argparse
 import contextlib
 import math
 import os
+import signal
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -37,19 +39,23 @@ from looped_tf import (
 )
 from looped_tf.checkpoint import NonFiniteCheckpointError
 from looped_tf.optim import build_optimizer, make_adamw_optimizer
-from looped_tf.sampling import sample_depth_distributed
+from looped_tf.sampling import sample_depths_distributed
 from looped_tf.telemetry import NonFiniteTracker
 from looped_tf.train_step import tbptt_forward_and_loss
 
 
 def _get_dtype(name: str, device: torch.device) -> torch.dtype:
-    if device.type == "cpu" and name == "float16":
-        return torch.float32
+    if name == "float16":
+        raise ValueError(
+            "dtype 'float16' is not supported for training (no GradScaler / loss scaling is wired); "
+            "use 'bfloat16' or 'float32'."
+        )
     mapping = {
         "float32": torch.float32,
         "bfloat16": torch.bfloat16,
-        "float16": torch.float16,
     }
+    if name not in mapping:
+        raise ValueError(f"Unsupported training dtype: {name!r}")
     return mapping[name]
 
 
@@ -211,10 +217,12 @@ def run_training(
         model = DDP(base_model, **ddp_kwargs)
     elif strategy == "fsdp":
         wrap_policy = ModuleWrapPolicy({TransformerBlock})
+        # Keep registered buffers (notably RoPE inv_freq/cos/sin) in fp32 so FSDP does not
+        # round frequencies to bf16 and drift rotary angles at long positions.
         mp_policy = MixedPrecision(
             param_dtype=amp_dtype,
             reduce_dtype=amp_dtype,
-            buffer_dtype=amp_dtype,
+            buffer_dtype=torch.float32,
         )
         model = FSDP(
             base_model,
@@ -318,12 +326,26 @@ def run_training(
         )
 
     preempted_stop = False
+    preempt_saved = False
     nan_abort = False
+    nan_abort_message = ""
+    preempt_flag_env = os.environ.get("LOOPED_TF_PREEMPT_FILE")
+    preempt_flag_path = Path(preempt_flag_env) if preempt_flag_env else None
+    preempt_done_env = os.environ.get("LOOPED_TF_PREEMPT_DONE_FILE")
+    preempt_done_path = Path(preempt_done_env) if preempt_done_env else None
     nan_tracker = NonFiniteTracker(max_consecutive_nonfinite=5, grad_norm_spike_threshold=100.0)
-    with (
+    try:
+      with (
         PreemptionSignalHandler() as preemption,
         TelemetryLogger(out_dir, is_main=is_main, hooks=telemetry_hooks, console=True) as telemetry,
-    ):
+      ):
+        def _poll_preempt_flag() -> None:
+            if preempt_flag_path is not None and not preemption.preempted:
+                if preempt_flag_path.exists():
+                    preemption.preempted = True
+                    if preemption.received_signal is None:
+                        preemption.received_signal = signal.SIGUSR1
+
         model.train()
         t_log = time.perf_counter()
         tokens_since_log = 0
@@ -331,7 +353,18 @@ def run_training(
         last_saved_step: int | None = None
         final_step = start_step
 
+        _poll_preempt_flag()
+        if start_step < train_cfg.max_steps and preemption.check_preempted(is_dist=is_dist, device=device):
+            if is_main:
+                print(
+                    f"[preemption] Received signal {preemption.received_signal} before step {start_step + 1}; "
+                    f"stopping cleanly."
+                )
+            preempted_stop = True
+
         for step in range(start_step, train_cfg.max_steps):
+            if preempted_stop:
+                break
             current_lr = float(optimizer.param_groups[0]["lr"])
             optimizer.zero_grad(set_to_none=True)
 
@@ -339,6 +372,15 @@ def run_training(
             loss_main_acc: torch.Tensor | None = None
             loss_aux_acc: torch.Tensor | None = None
             last_r = 0
+
+            # Sample all (r, aux_j) pairs for this optimizer step in a single rank-0 broadcast
+            # (1 host sync per step instead of 2 per micro-step).
+            step_depths = sample_depths_distributed(
+                config=model_cfg,
+                count=grad_accum,
+                generator=depth_gen,
+                device=device,
+            )
 
             for micro_idx in range(grad_accum):
                 if train_loader is not None:
@@ -353,12 +395,7 @@ def run_training(
                         data_tokens=data_tokens,
                     )
 
-                # Sample (r, aux_j) on rank 0 and broadcast to all ranks BEFORE forward pass.
-                r, aux_j = sample_depth_distributed(
-                    config=model_cfg,
-                    generator=depth_gen,
-                    device=device,
-                )
+                r, aux_j = step_depths[micro_idx]
                 last_r = r
 
                 use_no_sync = strategy in ("ddp", "fsdp") and micro_idx < grad_accum - 1
@@ -418,18 +455,24 @@ def run_training(
                 optimizer.zero_grad(set_to_none=True)
                 if health.fatal:
                     nan_abort = True
+                    nan_abort_message = next(
+                        (a["message"] for a in health.alerts if a.get("kind") == "NONFINITE_ABORT"),
+                        f"NONFINITE_ABORT at step {next_step}",
+                    )
                     break
-                continue
+            else:
+                optimizer.step()
+                scheduler.step()
 
-            optimizer.step()
-            scheduler.step()
-
+            # Advance final_step on non-fatal skips as well so checkpoint labels match consumed
+            # dataloader batches and boundary eval/checkpoint/preemption checks still fire.
             final_step = next_step
             should_log = (
                 next_step % train_cfg.log_interval == 0
                 or step == 0
                 or next_step == train_cfg.max_steps
             )
+            _poll_preempt_flag()
             preempted_now = preemption.check_preempted(is_dist=is_dist, device=device)
 
             if should_log or preempted_now:
@@ -528,6 +571,7 @@ def run_training(
                 if is_main:
                     label = "preemption" if preempted_stop else "final"
                     print(f"Saved {label} resumable checkpoint to {saved_ckpt}")
+                preempt_saved = True
             except NonFiniteCheckpointError as exc:
                 if is_main:
                     telemetry.log_alert(
@@ -535,9 +579,16 @@ def run_training(
                         kind="NONFINITE_CHECKPOINT_SKIPPED",
                         message=str(exc),
                     )
+        elif not nan_abort:
+            preempt_saved = True
 
-    # Save inference checkpoint only on normal completion (skip slow full offload on preemption or NaN abort).
-    if not preempted_stop and not nan_abort:
+      if nan_abort:
+        if is_main:
+            print(f"[FATAL] {nan_abort_message}; aborting with non-zero exit.", file=sys.stderr, flush=True)
+        raise RuntimeError(nan_abort_message)
+
+      # Save inference checkpoint only on normal completion (skip slow full offload on preemption or NaN abort).
+      if not preempted_stop:
         if strategy == "fsdp":
             assert isinstance(model, FSDP)
             full_cfg = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
@@ -552,8 +603,13 @@ def run_training(
             target.save_pretrained(out_dir)
             print(f"Saved checkpoint to {out_dir}")
 
-    if is_dist:
+      if is_dist:
         dist.barrier()
+
+      if preempted_stop and preempt_saved and is_main and preempt_done_path is not None:
+        preempt_done_path.write_text("ok\n", encoding="utf-8")
+    finally:
+      if is_dist and dist.is_initialized():
         dist.destroy_process_group()
 
     return out_dir
@@ -632,6 +688,10 @@ def main() -> None:
         train_cfg.optimizer = args.optimizer
     if args.muon_lr is not None:
         train_cfg.muon_lr = args.muon_lr
+
+    # Re-validate after CLI overrides (e.g. --log-interval 0 or --batch-size 0).
+    model_cfg.__post_init__()
+    train_cfg.__post_init__()
 
     run_training(
         model_cfg=model_cfg,

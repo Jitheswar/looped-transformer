@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import os
 import random
@@ -14,15 +15,449 @@ import numpy as np
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
+from torch.distributed._shard.sharded_tensor import (
+    Shard,
+    ShardedTensor,
+    ShardedTensorMetadata,
+    ShardMetadata,
+)
+from torch.distributed._shard.sharded_tensor.metadata import TensorProperties
+from torch.distributed.checkpoint.state_dict import (
+    get_model_state_dict,
+    get_state_dict,
+    set_model_state_dict,
+    set_state_dict,
+)
+from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 import torch.nn as nn
-from torch.distributed.checkpoint.state_dict import get_state_dict, set_state_dict
 
 _LATEST_FILE = "latest.txt"
 _STEP_PREFIX = "step_"
+_OPTIM_FORMAT_V2 = "v2_sharded"
+_WRAPPER_PATH_TOKENS = frozenset({"_fsdp_wrapped_module", "_orig_mod", "module"})
 
 
 class NonFiniteCheckpointError(ValueError):
     """Raised when saving a checkpoint would persist NaN/Inf model or optimizer tensors."""
+
+
+@dataclass(frozen=True)
+class _ParamShardSpec:
+    fqn: str
+    is_sharded: bool
+    in_shard: bool
+    orig_numel: int
+    start_idx: int
+    numel_in_shard: int
+
+
+def _clean_fqn(name: str) -> str:
+    """Strip FSDP / DDP / torch.compile wrapper tokens from a parameter FQN."""
+    return ".".join(part for part in name.split(".") if part and part not in _WRAPPER_PATH_TOKENS)
+
+
+def _dtype_to_name(dtype: torch.dtype) -> str:
+    return str(dtype).removeprefix("torch.")
+
+
+def _name_to_dtype(name: str) -> torch.dtype:
+    dtype = getattr(torch, name, None)
+    if not isinstance(dtype, torch.dtype):
+        raise ValueError(f"Unsupported torch dtype name in checkpoint schema: {name!r}")
+    return dtype
+
+
+def _collect_param_shard_info(model: nn.Module) -> dict[nn.Parameter, _ParamShardSpec]:
+    """Map every model parameter to its canonical FQN and FSDP1 shard slice metadata."""
+    specs: dict[nn.Parameter, _ParamShardSpec] = {}
+    for mod_name, mod in model.named_modules():
+        if not isinstance(mod, FSDP):
+            continue
+        handle = getattr(mod, "_handle", None)
+        flat_param = getattr(handle, "flat_param", None) if handle is not None else None
+        if flat_param is None:
+            continue
+        params = getattr(flat_param, "_params", None)
+        fqns = getattr(flat_param, "_fqns", None)
+        numels = getattr(flat_param, "_numels", None)
+        shard_infos = getattr(flat_param, "_shard_param_infos", None)
+        if not params or fqns is None or numels is None or shard_infos is None:
+            continue
+        clean_mod = _clean_fqn(mod_name)
+        for p, rel_fqn, orig_numel, sinfo in zip(params, fqns, numels, shard_infos):
+            clean_rel = _clean_fqn(rel_fqn)
+            full_fqn = f"{clean_mod}.{clean_rel}" if clean_mod else clean_rel
+            numel_in_shard = int(sinfo.numel_in_shard or 0) if sinfo.in_shard else 0
+            in_shard = bool(sinfo.in_shard) and numel_in_shard > 0
+            start_idx = int(sinfo.intra_param_start_idx) if in_shard else 0
+            specs[p] = _ParamShardSpec(
+                fqn=full_fqn,
+                is_sharded=True,
+                in_shard=in_shard,
+                orig_numel=int(orig_numel),
+                start_idx=start_idx,
+                numel_in_shard=numel_in_shard,
+            )
+
+    for raw_name, p in model.named_parameters():
+        if p in specs:
+            continue
+        numel = int(p.numel())
+        specs[p] = _ParamShardSpec(
+            fqn=_clean_fqn(raw_name),
+            is_sharded=False,
+            in_shard=numel > 0,
+            orig_numel=numel,
+            start_idx=0,
+            numel_in_shard=numel,
+        )
+    return specs
+
+
+def _make_sharded_tensor_for_param(
+    *,
+    local_tensor: torch.Tensor | None,
+    rank: int,
+    orig_numel: int,
+    dtype: torch.dtype,
+    active_shards: list[tuple[int, int, int, str]],
+) -> ShardedTensor:
+    """Wrap a 1D local optimizer-state shard (or empty list) into a DCP-reshardable ShardedTensor."""
+    shards_md: list[ShardMetadata] = []
+    my_md: ShardMetadata | None = None
+    for r, r_start, r_numel, r_dev in active_shards:
+        md = ShardMetadata(
+            shard_offsets=[r_start],
+            shard_sizes=[r_numel],
+            placement=f"rank:{r}/{r_dev}",
+        )
+        shards_md.append(md)
+        if r == rank:
+            my_md = md
+
+    st_md = ShardedTensorMetadata(
+        shards_metadata=shards_md,
+        size=torch.Size([orig_numel]),
+        tensor_properties=TensorProperties(
+            dtype=dtype,
+            layout=torch.strided,
+            requires_grad=False,
+            memory_format=torch.contiguous_format,
+            pin_memory=False,
+        ),
+    )
+    if my_md is not None:
+        assert local_tensor is not None
+        local_shards = [Shard(local_tensor, my_md)]
+    else:
+        local_shards = []
+    return ShardedTensor._init_from_local_shards_and_global_metadata(local_shards, st_md)
+
+
+def _serialize_optim_param_groups(
+    optimizer: torch.optim.Optimizer,
+    param_specs: dict[nn.Parameter, _ParamShardSpec],
+) -> list[dict[str, Any]]:
+    """Extract weights_only-safe hyperparameters from optimizer.param_groups."""
+    groups_out: list[dict[str, Any]] = []
+    for group in optimizer.param_groups:
+        entry: dict[str, Any] = {}
+        for k, v in group.items():
+            if k in ("params", "orig_shapes"):
+                continue
+            if torch.is_tensor(v):
+                entry[k] = v.detach().cpu()
+            else:
+                entry[k] = v
+        entry["param_fqns"] = [
+            param_specs[p].fqn for p in group["params"] if p in param_specs
+        ]
+        groups_out.append(entry)
+    return groups_out
+
+
+def _restore_optim_param_groups(
+    optimizer: torch.optim.Optimizer,
+    saved_groups: Any,
+) -> None:
+    """Restore saved hyperparameters into optimizer.param_groups without disturbing param refs."""
+    if not isinstance(saved_groups, list) or len(saved_groups) != len(optimizer.param_groups):
+        return
+    for dst_group, src_group in zip(optimizer.param_groups, saved_groups):
+        if not isinstance(src_group, dict):
+            continue
+        for k, v in src_group.items():
+            if k in ("params", "orig_shapes", "param_fqns"):
+                continue
+            dst_group[k] = v
+
+
+def _build_dcp_optim_save_state(
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    rank: int,
+    world_size: int,
+) -> tuple[dict[str, Any], dict[str, dict[str, dict[str, Any]]], list[dict[str, Any]]]:
+    """Build rank-aware DCP optimizer tensors and weights_only-safe schema for FSDP/DDP.
+
+    Avoids FSDP1's ``FSDP.optim_state_dict`` flat-param key-homogeneity bug (which crashes
+    when Muon and AdamW parameters share an FSDP unit) and stores every per-element state as
+    a 1D ``ShardedTensor`` (or 1D ``Tensor`` under DDP) so DCP natively reshards across
+    arbitrary world sizes on load.
+    """
+    param_specs = _collect_param_shard_info(model)
+    opt_params = [p for g in optimizer.param_groups for p in g["params"] if p in param_specs]
+    fqn_to_param = {param_specs[p].fqn: p for p in opt_params}
+
+    local_layout: dict[str, tuple[bool, int, bool, int, int, str]] = {}
+    local_state_meta: dict[str, dict[str, dict[str, Any]]] = {}
+
+    for p in opt_params:
+        spec = param_specs[p]
+        local_layout[spec.fqn] = (
+            spec.is_sharded,
+            spec.orig_numel,
+            spec.in_shard,
+            spec.start_idx,
+            spec.numel_in_shard,
+            str(p.device),
+        )
+        p_state = optimizer.state.get(p)
+        if not p_state:
+            continue
+        meta_for_param: dict[str, dict[str, Any]] = {}
+        for sk, val in p_state.items():
+            if torch.is_tensor(val):
+                dtype_name = _dtype_to_name(val.dtype)
+                if val.ndim == 0:
+                    meta_for_param[sk] = {
+                        "kind": "scalar_tensor",
+                        "dtype": dtype_name,
+                        "on_param_device": val.device == p.device,
+                        "value": val.detach().cpu().item(),
+                    }
+                elif spec.in_shard and int(val.numel()) == spec.numel_in_shard:
+                    meta_for_param[sk] = {
+                        "kind": "sharded_tensor",
+                        "dtype": dtype_name,
+                    }
+                else:
+                    meta_for_param[sk] = {
+                        "kind": "tensor",
+                        "dtype": dtype_name,
+                        "shape": list(val.shape),
+                    }
+            else:
+                meta_for_param[sk] = {"kind": "python", "value": val}
+        if meta_for_param:
+            local_state_meta[spec.fqn] = meta_for_param
+
+    all_rank_info: list[Any] = [None] * world_size
+    dist.all_gather_object(all_rank_info, (local_layout, local_state_meta))
+
+    # Merge state schemas deterministically across all ranks (lowest rank with state wins).
+    optim_schema: dict[str, dict[str, dict[str, Any]]] = {}
+    for _, rank_meta in all_rank_info:
+        for fqn, sk_map in rank_meta.items():
+            dst = optim_schema.setdefault(fqn, {})
+            for sk, entry in sk_map.items():
+                if sk not in dst:
+                    dst[sk] = entry
+
+    dcp_optim_tensors: dict[str, Any] = {}
+    for fqn in sorted(optim_schema.keys()):
+        p = fqn_to_param[fqn]
+        spec = param_specs[p]
+        p_state = optimizer.state.get(p, {})
+        active_shards: list[tuple[int, int, int, str]] = []
+        if spec.is_sharded:
+            for r in range(world_size):
+                _, _, r_in, r_start, r_numel, r_dev = all_rank_info[r][0][fqn]
+                if r_in and r_numel > 0:
+                    active_shards.append((r, r_start, r_numel, r_dev))
+
+        for sk in sorted(optim_schema[fqn].keys()):
+            entry = optim_schema[fqn][sk]
+            kind = entry["kind"]
+            dcp_key = f"{fqn}.{sk}"
+            if kind == "sharded_tensor":
+                dtype = _name_to_dtype(entry["dtype"])
+                if spec.is_sharded:
+                    if spec.in_shard:
+                        val = p_state.get(sk)
+                        if torch.is_tensor(val) and int(val.numel()) == spec.numel_in_shard:
+                            local_1d = val.detach().reshape(-1).to(dtype=dtype).contiguous()
+                        else:
+                            local_1d = torch.zeros(
+                                (spec.numel_in_shard,), dtype=dtype, device=p.device
+                            )
+                    else:
+                        local_1d = None
+                    dcp_optim_tensors[dcp_key] = _make_sharded_tensor_for_param(
+                        local_tensor=local_1d,
+                        rank=rank,
+                        orig_numel=spec.orig_numel,
+                        dtype=dtype,
+                        active_shards=active_shards,
+                    )
+                else:
+                    val = p_state.get(sk)
+                    if torch.is_tensor(val) and int(val.numel()) == spec.orig_numel:
+                        dcp_optim_tensors[dcp_key] = (
+                            val.detach().reshape(-1).to(dtype=dtype).contiguous()
+                        )
+                    else:
+                        dcp_optim_tensors[dcp_key] = torch.zeros(
+                            (spec.orig_numel,), dtype=dtype, device=p.device
+                        )
+            elif kind == "tensor":
+                dtype = _name_to_dtype(entry["dtype"])
+                shape = tuple(int(d) for d in entry["shape"])
+                val = p_state.get(sk)
+                if torch.is_tensor(val) and tuple(val.shape) == shape:
+                    dcp_optim_tensors[dcp_key] = val.detach().to(dtype=dtype).contiguous()
+                else:
+                    dcp_optim_tensors[dcp_key] = torch.zeros(shape, dtype=dtype, device=p.device)
+
+    param_groups = _serialize_optim_param_groups(optimizer, param_specs)
+    return dcp_optim_tensors, optim_schema, param_groups
+
+
+def _load_dcp_v2(
+    ckpt_dir: Path,
+    trainer_state: dict[str, Any],
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    *,
+    is_dist: bool,
+    rank: int,
+    world_size: int,
+) -> None:
+    """Load a v2 DCP checkpoint with full resharding across arbitrary world sizes."""
+    param_specs = _collect_param_shard_info(model)
+    opt_params = [p for g in optimizer.param_groups for p in g["params"] if p in param_specs]
+    fqn_to_param = {param_specs[p].fqn: p for p in opt_params}
+
+    optim_schema: dict[str, dict[str, dict[str, Any]]] = trainer_state.get("optim_schema") or {}
+
+    if is_dist:
+        local_layout = {
+            param_specs[p].fqn: (
+                param_specs[p].is_sharded,
+                param_specs[p].orig_numel,
+                param_specs[p].in_shard,
+                param_specs[p].start_idx,
+                param_specs[p].numel_in_shard,
+                str(p.device),
+            )
+            for p in opt_params
+        }
+        all_layouts: list[Any] = [None] * world_size
+        dist.all_gather_object(all_layouts, local_layout)
+        msd = get_model_state_dict(model)
+    else:
+        all_layouts = [
+            {
+                param_specs[p].fqn: (
+                    False,
+                    param_specs[p].orig_numel,
+                    param_specs[p].in_shard,
+                    0,
+                    param_specs[p].orig_numel,
+                    str(p.device),
+                )
+                for p in opt_params
+            }
+        ]
+        # Map clean FQNs to raw state_dict entries for non-distributed DCP load.
+        raw_msd = model.state_dict()
+        clean_to_raw = {_clean_fqn(k): k for k in raw_msd}
+        msd = {clean_k: raw_msd[raw_k].clone() for clean_k, raw_k in clean_to_raw.items()}
+
+    dcp_optim_tensors: dict[str, Any] = {}
+    local_targets: list[tuple[nn.Parameter, str, torch.Tensor, str]] = []
+
+    for fqn in sorted(optim_schema.keys()):
+        if fqn not in fqn_to_param:
+            continue
+        p = fqn_to_param[fqn]
+        spec = param_specs[p]
+        active_shards: list[tuple[int, int, int, str]] = []
+        if is_dist and spec.is_sharded:
+            for r in range(world_size):
+                _, _, r_in, r_start, r_numel, r_dev = all_layouts[r][fqn]
+                if r_in and r_numel > 0:
+                    active_shards.append((r, r_start, r_numel, r_dev))
+
+        for sk in sorted(optim_schema[fqn].keys()):
+            entry = optim_schema[fqn][sk]
+            kind = entry["kind"]
+            dcp_key = f"{fqn}.{sk}"
+            if kind == "sharded_tensor":
+                dtype = _name_to_dtype(entry["dtype"])
+                if is_dist and spec.is_sharded:
+                    if spec.in_shard:
+                        buf = torch.empty((spec.numel_in_shard,), dtype=dtype, device=p.device)
+                        local_targets.append((p, sk, buf, kind))
+                    else:
+                        buf = None
+                    dcp_optim_tensors[dcp_key] = _make_sharded_tensor_for_param(
+                        local_tensor=buf,
+                        rank=rank,
+                        orig_numel=spec.orig_numel,
+                        dtype=dtype,
+                        active_shards=active_shards,
+                    )
+                else:
+                    buf = torch.empty((spec.orig_numel,), dtype=dtype, device=p.device)
+                    dcp_optim_tensors[dcp_key] = buf
+                    local_targets.append((p, sk, buf, kind))
+            elif kind == "tensor":
+                dtype = _name_to_dtype(entry["dtype"])
+                shape = tuple(int(d) for d in entry["shape"])
+                buf = torch.empty(shape, dtype=dtype, device=p.device)
+                dcp_optim_tensors[dcp_key] = buf
+                local_targets.append((p, sk, buf, kind))
+
+    dcp_payload: dict[str, Any] = {"model": msd}
+    if dcp_optim_tensors:
+        dcp_payload["optimizer"] = dcp_optim_tensors
+
+    dcp.load(dcp_payload, checkpoint_id=str(ckpt_dir / "dcp"), no_dist=not is_dist)
+
+    if is_dist:
+        set_model_state_dict(model, msd)
+    else:
+        restored_raw = {clean_to_raw[clean_k]: v for clean_k, v in msd.items()}
+        model.load_state_dict(restored_raw, strict=True)
+
+    optimizer.state.clear()
+    for p, sk, buf, kind in local_targets:
+        if kind == "sharded_tensor":
+            optimizer.state[p][sk] = buf.view_as(p)
+        else:
+            optimizer.state[p][sk] = buf
+
+    for fqn, sk_map in optim_schema.items():
+        if fqn not in fqn_to_param:
+            continue
+        p = fqn_to_param[fqn]
+        spec = param_specs[p]
+        if not spec.in_shard:
+            continue
+        for sk, entry in sk_map.items():
+            kind = entry["kind"]
+            if kind == "scalar_tensor":
+                dtype = _name_to_dtype(entry["dtype"])
+                target_dev = p.device if entry.get("on_param_device", True) else torch.device("cpu")
+                optimizer.state[p][sk] = torch.tensor(entry["value"], dtype=dtype, device=target_dev)
+            elif kind == "python":
+                optimizer.state[p][sk] = entry["value"]
+
+    _restore_optim_param_groups(optimizer, trainer_state.get("optim_param_groups"))
+    shard_cache = getattr(optimizer, "_shard_lens_cache", None)
+    if isinstance(shard_cache, dict):
+        shard_cache.clear()
 
 
 def _fsync_dir(dir_path: Path) -> None:
@@ -124,6 +559,47 @@ def check_checkpoint_finite(
     return is_finite, bad
 
 
+def _serialize_numpy_rng(np_state: Any) -> Any:
+    """Convert `np.random.get_state()` tuple into weights_only=True safe Python primitives."""
+    if (
+        isinstance(np_state, tuple)
+        and len(np_state) == 5
+        and isinstance(np_state[1], np.ndarray)
+    ):
+        algo, keys, pos, has_gauss, cached_gauss = np_state
+        return {
+            "__numpy_rng__": True,
+            "algo": str(algo),
+            "keys": keys.tolist(),
+            "dtype": str(keys.dtype),
+            "pos": int(pos),
+            "has_gauss": int(has_gauss),
+            "cached_gauss": float(cached_gauss),
+        }
+    return np_state
+
+
+def _deserialize_numpy_rng(np_state: Any) -> Any:
+    """Restore a serialized numpy RNG dict back into the tuple expected by `np.random.set_state`."""
+    if isinstance(np_state, dict) and np_state.get("__numpy_rng__"):
+        return (
+            str(np_state["algo"]),
+            np.array(np_state["keys"], dtype=np.dtype(str(np_state["dtype"]))),
+            int(np_state["pos"]),
+            int(np_state["has_gauss"]),
+            float(np_state["cached_gauss"]),
+        )
+    return np_state
+
+
+def _serialize_rng_state(state: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of an RNG state dict containing only tensors and Python primitives."""
+    out = dict(state)
+    if out.get("numpy_rng") is not None:
+        out["numpy_rng"] = _serialize_numpy_rng(out["numpy_rng"])
+    return out
+
+
 def capture_rng_state(
     extra_generators: dict[str, torch.Generator] | None = None,
 ) -> dict[str, Any]:
@@ -150,7 +626,7 @@ def restore_rng_state(
     if state.get("python_rng") is not None:
         random.setstate(state["python_rng"])
     if state.get("numpy_rng") is not None:
-        np.random.set_state(state["numpy_rng"])
+        np.random.set_state(_deserialize_numpy_rng(state["numpy_rng"]))
     if state.get("torch_cpu_rng") is not None:
         torch.set_rng_state(state["torch_cpu_rng"])
     cuda_rng = state.get("torch_cuda_rng")
@@ -172,6 +648,10 @@ def _dist_info() -> tuple[bool, int, int]:
     return False, 0, 1
 
 
+def _step_num(path: Path) -> int:
+    return int(path.name[len(_STEP_PREFIX) :])
+
+
 def _list_step_dirs(checkpoint_root: Path) -> list[Path]:
     if not checkpoint_root.is_dir():
         return []
@@ -180,7 +660,27 @@ def _list_step_dirs(checkpoint_root: Path) -> list[Path]:
         for p in checkpoint_root.iterdir()
         if p.is_dir() and p.name.startswith(_STEP_PREFIX) and p.name[len(_STEP_PREFIX) :].isdigit()
     ]
-    return sorted(dirs, key=lambda p: int(p.name[len(_STEP_PREFIX) :]))
+    return sorted(dirs, key=_step_num)
+
+
+def _read_save_seq(ckpt_dir: Path) -> int:
+    meta_path = ckpt_dir / "meta.json"
+    if not meta_path.is_file():
+        return 0
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        return int(data.get("save_seq", 0))
+    except (OSError, ValueError, TypeError):
+        return 0
+
+
+def _next_save_seq(checkpoint_root: Path) -> int:
+    existing = [
+        _read_save_seq(p)
+        for p in _list_step_dirs(checkpoint_root)
+        if _is_valid_checkpoint_dir(p)
+    ]
+    return max(existing, default=0) + 1
 
 
 def _is_valid_checkpoint_dir(path: Path) -> bool:
@@ -214,10 +714,12 @@ def find_latest_checkpoint(checkpoint_root: str | Path) -> Path | None:
             candidate = root / rel
             if _is_valid_checkpoint_dir(candidate):
                 return candidate
-    for candidate in reversed(_list_step_dirs(root)):
-        if _is_valid_checkpoint_dir(candidate):
-            return candidate
-    return None
+    valid_dirs = [p for p in _list_step_dirs(root) if _is_valid_checkpoint_dir(p)]
+    if not valid_dirs:
+        return None
+    # Prefer highest monotonic save_seq (handles rollbacks if latest.txt is corrupt),
+    # breaking ties by step number for legacy checkpoints without save_seq.
+    return max(valid_dirs, key=lambda p: (_read_save_seq(p), _step_num(p)))
 
 
 def _resolve_checkpoint_dir(checkpoint_path: str | Path) -> Path:
@@ -239,12 +741,45 @@ def _prune_old_checkpoints(
         return
     # Count only valid checkpoints so corrupt/partial dirs cannot evict the last known good one.
     valid_dirs = [p for p in _list_step_dirs(checkpoint_root) if _is_valid_checkpoint_dir(p)]
+    excess = len(valid_dirs) - keep_last_n
+    if excess <= 0:
+        _fsync_dir(checkpoint_root)
+        return
+
     protect_resolved = protect_dir.resolve() if protect_dir is not None else None
-    while len(valid_dirs) > keep_last_n:
-        oldest = valid_dirs.pop(0)
-        if protect_resolved is not None and oldest.resolve() == protect_resolved:
-            continue
-        shutil.rmtree(oldest, ignore_errors=True)
+    protect_step = (
+        _step_num(protect_dir)
+        if protect_dir is not None
+        and protect_dir.name.startswith(_STEP_PREFIX)
+        and protect_dir.name[len(_STEP_PREFIX) :].isdigit()
+        else None
+    )
+
+    candidates = [
+        p
+        for p in valid_dirs
+        if protect_resolved is None or p.resolve() != protect_resolved
+    ]
+
+    if protect_step is not None:
+        # After a rollback (e.g. rolling back from step 300 to 100 and saving 125),
+        # evict superseded future-step checkpoints (> protect_step, highest first)
+        # before evicting active-run ancestors (< protect_step, lowest first).
+        superseded_future = sorted(
+            (p for p in candidates if _step_num(p) > protect_step),
+            key=_step_num,
+            reverse=True,
+        )
+        older_ancestors = sorted(
+            (p for p in candidates if _step_num(p) < protect_step),
+            key=_step_num,
+        )
+        eviction_order = superseded_future + older_ancestors
+    else:
+        eviction_order = sorted(candidates, key=_step_num)
+
+    for victim in eviction_order[:excess]:
+        shutil.rmtree(victim, ignore_errors=True)
     _fsync_dir(checkpoint_root)
 
 
@@ -269,7 +804,10 @@ def save_training_checkpoint(
     - Flushes & fsyncs checkpoint files and parent directories before atomic replacement.
     - Swaps existing ``step_XXXXXXXX`` via a backup dir so a failed replace never destroys it.
     - Removes temporary staging directories/files on ``OSError`` / ``ENOSPC`` or any write error.
-    - Prunes only valid checkpoints so corrupt dirs can never evict the last known good checkpoint.
+    - Prunes only valid checkpoints so corrupt dirs can never evict the last known good checkpoint,
+      and evicts superseded future-step checkpoints first after a rollback.
+    - All `.pt` files are written exclusively with tensors and Python primitives so every
+      ``torch.load`` uses ``weights_only=True``.
     """
     is_dist, rank, world_size = _dist_info()
 
@@ -301,10 +839,21 @@ def save_training_checkpoint(
 
     replaced_backup = False
     try:
+        optim_format: str | None = None
+        optim_schema: dict[str, dict[str, dict[str, Any]]] | None = None
+        optim_param_groups: list[dict[str, Any]] | None = None
+
         if is_dist:
-            msd, osd = get_state_dict(model, optimizer)
-            dcp.save({"model": msd, "optimizer": osd}, checkpoint_id=str(tmp_dir / "dcp"))
+            msd = get_model_state_dict(model)
+            dcp_optim_tensors, optim_schema, optim_param_groups = _build_dcp_optim_save_state(
+                model, optimizer, rank=rank, world_size=world_size
+            )
+            dcp_payload: dict[str, Any] = {"model": msd}
+            if dcp_optim_tensors:
+                dcp_payload["optimizer"] = dcp_optim_tensors
+            dcp.save(dcp_payload, checkpoint_id=str(tmp_dir / "dcp"))
             backend = "dcp"
+            optim_format = _OPTIM_FORMAT_V2
         else:
             _atomic_torch_save(
                 {
@@ -318,22 +867,36 @@ def save_training_checkpoint(
         # Per-rank RNG & dataloader cursor state so depth/data streams resume deterministically.
         rank_payload = {
             "rank": rank,
-            "rng": capture_rng_state(extra_generators=extra_generators),
+            "rng": _serialize_rng_state(capture_rng_state(extra_generators=extra_generators)),
             "dataloader": dataloader.state_dict() if dataloader is not None else None,
         }
         _atomic_torch_save(rank_payload, rank_state_path)
 
         if rank == 0:
-            trainer_state = {
+            save_seq = _next_save_seq(root)
+            trainer_state: dict[str, Any] = {
                 "step": int(step),
+                "save_seq": save_seq,
                 "backend": backend,
                 "world_size": world_size,
                 "scheduler": scheduler.state_dict() if scheduler is not None else None,
             }
+            if optim_format is not None:
+                trainer_state["optim_format"] = optim_format
+                trainer_state["optim_schema"] = optim_schema
+                trainer_state["optim_param_groups"] = optim_param_groups
             _atomic_torch_save(trainer_state, tmp_dir / "trainer_state.pt")
             _write_text_fsynced(
                 tmp_dir / "meta.json",
-                json.dumps({"step": int(step), "backend": backend, "world_size": world_size}, indent=2),
+                json.dumps(
+                    {
+                        "step": int(step),
+                        "save_seq": save_seq,
+                        "backend": backend,
+                        "world_size": world_size,
+                    },
+                    indent=2,
+                ),
             )
             _fsync_dir(tmp_dir)
 
@@ -396,19 +959,34 @@ def load_training_checkpoint(
     Returns the saved integer `step` counter. RNG states are restored last so no loader call
     perturbs randomness before the next training iteration.
     """
-    is_dist, rank, _ = _dist_info()
+    is_dist, rank, world_size = _dist_info()
     ckpt_dir = _resolve_checkpoint_dir(checkpoint_path)
 
-    trainer_state = torch.load(ckpt_dir / "trainer_state.pt", map_location="cpu", weights_only=False)
+    trainer_state = torch.load(ckpt_dir / "trainer_state.pt", map_location="cpu", weights_only=True)
     step = int(trainer_state["step"])
     backend = str(trainer_state["backend"])
 
-    if backend == "dcp" and is_dist:
-        msd, osd = get_state_dict(model, optimizer)
-        dcp.load({"model": msd, "optimizer": osd}, checkpoint_id=str(ckpt_dir / "dcp"))
-        set_state_dict(model, optimizer, model_state_dict=msd, optim_state_dict=osd)
+    if backend == "dcp":
+        if trainer_state.get("optim_format") == _OPTIM_FORMAT_V2:
+            _load_dcp_v2(
+                ckpt_dir,
+                trainer_state,
+                model,
+                optimizer,
+                is_dist=is_dist,
+                rank=rank,
+                world_size=world_size,
+            )
+        elif is_dist:
+            msd, osd = get_state_dict(model, optimizer)
+            dcp.load({"model": msd, "optimizer": osd}, checkpoint_id=str(ckpt_dir / "dcp"))
+            set_state_dict(model, optimizer, model_state_dict=msd, optim_state_dict=osd)
+        else:
+            raise RuntimeError(
+                f"Legacy checkpoint backend {backend!r} is incompatible with current distributed state (is_dist={is_dist})"
+            )
     elif backend == "torch":
-        payload = torch.load(ckpt_dir / "model_optim.pt", map_location="cpu", weights_only=False)
+        payload = torch.load(ckpt_dir / "model_optim.pt", map_location="cpu", weights_only=True)
         model.load_state_dict(payload["model"], strict=True)
         optimizer.load_state_dict(payload["optimizer"])
     else:
@@ -423,7 +1001,7 @@ def load_training_checkpoint(
     if not rank_file.is_file():
         rank_file = ckpt_dir / "rank_0_state.pt"
     if rank_file.is_file():
-        rank_payload = torch.load(rank_file, map_location="cpu", weights_only=False)
+        rank_payload = torch.load(rank_file, map_location="cpu", weights_only=True)
         if dataloader is not None and rank_payload.get("dataloader") is not None:
             dataloader.load_state_dict(rank_payload["dataloader"])
         if rank_payload.get("rng") is not None:

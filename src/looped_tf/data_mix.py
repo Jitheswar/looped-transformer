@@ -72,11 +72,15 @@ def format_openr1_math_row(row: dict[str, Any]) -> str | None:
                     break
 
         if chosen is not None:
-            if "<think>" in chosen and "</think>" in chosen:
-                after_open = chosen.split("<think>", 1)[1]
-                trace_part, ans_part = after_open.split("</think>", 1)
-                trace = trace_part.strip()
-                final_ans = ans_part.strip()
+            open_idx = chosen.find("<think>")
+            close_idx = (
+                chosen.find("</think>", open_idx + len("<think>"))
+                if open_idx != -1
+                else -1
+            )
+            if open_idx != -1 and close_idx != -1:
+                trace = chosen[open_idx + len("<think>") : close_idx].strip()
+                final_ans = chosen[close_idx + len("</think>") :].strip()
                 if not final_ans:
                     final_ans = str(row.get("answer") or row.get("solution") or "").strip()
             else:

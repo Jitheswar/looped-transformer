@@ -198,17 +198,70 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     exit 0
 fi
 
+PREEMPT_GRACE_SECONDS="${PREEMPT_GRACE_SECONDS:-300}"
+PREEMPT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/looped_tf_preempt.XXXXXX")"
+export LOOPED_TF_PREEMPT_FILE="${PREEMPT_DIR}/stop"
+export LOOPED_TF_PREEMPT_DONE_FILE="${PREEMPT_DIR}/done"
+
+cleanup_preempt_dir() {
+    rm -rf "${PREEMPT_DIR}"
+}
+trap cleanup_preempt_dir EXIT
+
 CHILD_PID=""
-forward_signal() {
-    local sig="$1"
-    if [[ -n "${CHILD_PID}" ]] && kill -0 "${CHILD_PID}" 2>/dev/null; then
-        echo "[launch_hpc] Received ${sig}; forwarding to torchrun (pid=${CHILD_PID})..." >&2
-        kill -"${sig}" "${CHILD_PID}" 2>/dev/null || true
+PREEMPT_REQUESTED=0
+SIGNALED_WORKERS=0
+
+list_child_pids() {
+    local parent="$1"
+    ps -o pid= --ppid "${parent}" 2>/dev/null | awk '{print $1}' || true
+}
+
+signal_workers_usr1() {
+    if [[ -z "${CHILD_PID}" ]]; then
+        return
+    fi
+    local pids
+    pids="$(list_child_pids "${CHILD_PID}")"
+    if [[ -n "${pids}" ]]; then
+        local wpid
+        for wpid in ${pids}; do
+            kill -USR1 "${wpid}" 2>/dev/null || true
+        done
+        SIGNALED_WORKERS=1
+        echo "[launch_hpc] Signaled workers with USR1: ${pids//$'\n'/ }" >&2
     fi
 }
-trap 'forward_signal TERM' TERM
-trap 'forward_signal USR1' USR1
-trap 'forward_signal INT' INT
+
+handle_preempt() {
+    local sig="$1"
+    PREEMPT_REQUESTED=1
+    : > "${LOOPED_TF_PREEMPT_FILE}"
+    echo "[launch_hpc] Received ${sig}; initiating graceful preemption save (grace=${PREEMPT_GRACE_SECONDS}s)..." >&2
+    # Signal torchrun's worker children directly with USR1 rather than sending TERM/USR1
+    # to torchrun: USR1 kills torchrun without notifying session-isolated workers, and
+    # TERM starts torchrun's hardcoded 30s SIGKILL countdown. When workers save and exit 0,
+    # torchrun itself exits 0 cleanly.
+    if [[ "${SIGNALED_WORKERS}" -eq 0 ]]; then
+        signal_workers_usr1
+    fi
+}
+
+handle_int() {
+    PREEMPT_REQUESTED=1
+    : > "${LOOPED_TF_PREEMPT_FILE}"
+    echo "[launch_hpc] Received INT; initiating graceful shutdown..." >&2
+    if [[ "${SIGNALED_WORKERS}" -eq 0 ]]; then
+        signal_workers_usr1
+    fi
+    if [[ "${SIGNALED_WORKERS}" -eq 0 && -n "${CHILD_PID}" ]] && kill -0 "${CHILD_PID}" 2>/dev/null; then
+        kill -INT "${CHILD_PID}" 2>/dev/null || true
+    fi
+}
+
+trap 'handle_preempt TERM' TERM
+trap 'handle_preempt USR1' USR1
+trap 'handle_int' INT
 
 echo "[launch_hpc] Launching (${MODE}): ${LAUNCH_CMD[*]}"
 "${LAUNCH_CMD[@]}" &
@@ -216,10 +269,42 @@ CHILD_PID=$!
 set +e
 wait "${CHILD_PID}"
 EXIT_CODE=$?
-# If wait was interrupted by a trapped signal, wait again for graceful child shutdown.
-while kill -0 "${CHILD_PID}" 2>/dev/null; do
+# If wait was interrupted by a trapped signal, wait for graceful worker shutdown up to
+# PREEMPT_GRACE_SECONDS before escalating TERM to torchrun.
+if kill -0 "${CHILD_PID}" 2>/dev/null; then
+    GRACE_START="${SECONDS}"
+    ESCALATED=0
+    while kill -0 "${CHILD_PID}" 2>/dev/null; do
+        if [[ "${PREEMPT_REQUESTED}" -eq 1 ]]; then
+            # Workers may finish spawning shortly after the signal arrives.
+            if [[ "${SIGNALED_WORKERS}" -eq 0 ]]; then
+                signal_workers_usr1
+            fi
+            ELAPSED=$((SECONDS - GRACE_START))
+            if [[ "${ESCALATED}" -eq 0 && "${ELAPSED}" -ge "${PREEMPT_GRACE_SECONDS}" ]]; then
+                echo "[launch_hpc] Preemption grace period (${PREEMPT_GRACE_SECONDS}s) expired; sending TERM to torchrun (pid=${CHILD_PID})..." >&2
+                kill -TERM "${CHILD_PID}" 2>/dev/null || true
+                ESCALATED=1
+            fi
+            sleep 0.2
+        else
+            wait "${CHILD_PID}"
+            EXIT_CODE=$?
+        fi
+    done
     wait "${CHILD_PID}"
     EXIT_CODE=$?
-done
+elif [[ "${PREEMPT_REQUESTED}" -eq 1 ]]; then
+    # Reap real exit status if wait was interrupted right as torchrun exited.
+    wait "${CHILD_PID}"
+    EXIT_CODE=$?
+fi
 set -e
+
+if [[ "${PREEMPT_REQUESTED}" -eq 1 && -f "${LOOPED_TF_PREEMPT_DONE_FILE}" ]]; then
+    if [[ "${EXIT_CODE}" -ne 0 ]]; then
+        echo "[launch_hpc] Clean preemption checkpoint confirmed (torchrun rc=${EXIT_CODE}); exiting 0." >&2
+    fi
+    EXIT_CODE=0
+fi
 exit "${EXIT_CODE}"

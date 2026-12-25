@@ -150,12 +150,16 @@ def test_train_and_sft_zero_grad_set_to_none_and_nonfinite_guard() -> None:
     assert "zero_grad(set_to_none=True)" in sft_src
     assert "NonFiniteTracker" in train_src and "NonFiniteCheckpointError" in train_src
     assert "NonFiniteTracker" in sft_src and "NonFiniteCheckpointError" in sft_src
-    assert "if not preempted_stop and not nan_abort:" in train_src
+    assert "if nan_abort:" in train_src and "raise RuntimeError" in train_src
+    assert "if not preempted_stop:" in train_src
     assert "if not preempted_stop and not nan_abort:" in sft_src
 
 
 def test_train_py_no_sync_wraps_grad_accum_and_skips_nan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import contextlib
     import importlib.util
+    import socket
+    import torch.distributed as dist
 
     repo_root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location("train_script_opt", repo_root / "scripts" / "train.py")
@@ -187,7 +191,7 @@ def test_train_py_no_sync_wraps_grad_accum_and_skips_nan(tmp_path: Path, monkeyp
         lr=1e-3,
         max_steps=6,
         dtype="float32",
-        distributed_strategy="single",
+        distributed_strategy="ddp",
         log_interval=10,
         eval_interval=0,
         checkpoint_interval=0,
@@ -195,15 +199,52 @@ def test_train_py_no_sync_wraps_grad_accum_and_skips_nan(tmp_path: Path, monkeyp
         seed=0,
     )
 
-    # Force NaN grad norm on every step -> must abort after 5 consecutive skips without writing model.safetensors.
+    # Exercise genuine DDP.no_sync() across a 1-rank gloo process group: with grad_accum=3 and
+    # 5 steps executed before fatal abort, no_sync must be entered exactly 2 times per step (10 total).
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    monkeypatch.setenv("MASTER_PORT", str(port))
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+
+    no_sync_entries = 0
+    orig_ddp = train_mod.DDP
+
+    class _SpyDDP(orig_ddp):
+        @contextlib.contextmanager
+        def no_sync(self):
+            nonlocal no_sync_entries
+            no_sync_entries += 1
+            with super().no_sync():
+                yield
+
+    monkeypatch.setattr(train_mod, "DDP", _SpyDDP)
+    orig_init_dist = train_mod._init_distributed
+
+    def _force_dist_init(strategy: str):
+        dist.init_process_group(backend="gloo", init_method="env://", rank=0, world_size=1)
+        return True, 0, 1, 0, torch.device("cpu")
+
+    monkeypatch.setattr(train_mod, "_init_distributed", _force_dist_init)
+    assert orig_init_dist is not None
+
+    # Force NaN grad norm on every step -> must abort after 5 consecutive skips with RuntimeError
+    # (non-zero exit from CLI) and without writing model.safetensors.
     monkeypatch.setattr(
         torch.nn.utils,
         "clip_grad_norm_",
         lambda params, max_norm: torch.tensor(float("nan")),
     )
     out_dir = tmp_path / "nan_run"
-    train_mod.run_training(model_cfg=model_cfg, train_cfg=train_cfg, output_dir=out_dir)
+    with pytest.raises(RuntimeError, match="NONFINITE_ABORT"):
+        train_mod.run_training(model_cfg=model_cfg, train_cfg=train_cfg, output_dir=out_dir)
 
+    assert not dist.is_initialized(), "Process group must be destroyed on NaN abort"
+    assert no_sync_entries == 5 * (3 - 1), f"Expected 10 no_sync entries (2 per step x 5), got {no_sync_entries}"
     assert not (out_dir / "model.safetensors").exists(), "NaN abort must not export model.safetensors"
     lines = [json.loads(l) for l in (out_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
     alert_kinds = [r["kind"] for r in lines if r.get("type") == "alert"]
@@ -212,3 +253,55 @@ def test_train_py_no_sync_wraps_grad_accum_and_skips_nan(tmp_path: Path, monkeyp
     # Verify strict RFC 8259 JSON (no bare NaN/Infinity tokens).
     raw_text = (out_dir / "metrics.jsonl").read_text(encoding="utf-8")
     assert "NaN" not in raw_text and "Infinity" not in raw_text
+
+
+def test_sample_depths_distributed_single_broadcast(monkeypatch: pytest.MonkeyPatch) -> None:
+    import socket
+    import torch.distributed as dist
+    from looped_tf.sampling import sample_depth_distributed, sample_depths_distributed
+
+    cfg = LoopedTransformerConfig(
+        vocab_size=128,
+        d_model=32,
+        n_heads=2,
+        n_kv_heads=1,
+        mlp_hidden_dim=64,
+        prelude_layers=1,
+        core_layers=1,
+        coda_layers=1,
+        max_seq_len=16,
+        r_min=2,
+        r_max=8,
+        r_mean=4.0,
+        k_bptt=3,
+        aux_depth_loss_weight=0.1,
+    )
+    g1 = torch.Generator().manual_seed(123)
+    seq = [sample_depth_distributed(cfg, generator=g1) for _ in range(6)]
+    g2 = torch.Generator().manual_seed(123)
+    batched = sample_depths_distributed(cfg, count=6, generator=g2)
+    assert batched == seq
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    monkeypatch.setenv("MASTER_PORT", str(port))
+    dist.init_process_group(backend="gloo", init_method="env://", rank=0, world_size=1)
+    try:
+        bcast_calls = 0
+        orig_bcast = dist.broadcast
+
+        def _spy_bcast(*args, **kwargs):
+            nonlocal bcast_calls
+            bcast_calls += 1
+            return orig_bcast(*args, **kwargs)
+
+        monkeypatch.setattr(dist, "broadcast", _spy_bcast)
+        g3 = torch.Generator().manual_seed(123)
+        dist_batched = sample_depths_distributed(cfg, count=6, generator=g3, device="cpu")
+        assert dist_batched == seq
+        assert bcast_calls == 1, f"Expected 1 broadcast for 6 micro-steps, got {bcast_calls}"
+    finally:
+        dist.destroy_process_group()

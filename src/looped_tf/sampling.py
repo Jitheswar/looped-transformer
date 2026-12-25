@@ -50,6 +50,62 @@ def _resolve_broadcast_device(
     return torch.device("cpu")
 
 
+def _sample_one_on_rank0(
+    config: LoopedTransformerConfig,
+    generator: torch.Generator | None,
+) -> tuple[int, int]:
+    """Draw one `(r, aux_idx)` pair from the (CPU) generator; `aux_idx = -1` means no aux loss."""
+    r = sample_lognormal_poisson(
+        r_mean=config.r_mean,
+        r_sigma=config.r_sigma,
+        r_min=config.r_min,
+        r_max=config.r_max,
+        generator=generator,
+    )
+    aux_idx = -1
+    if config.aux_depth_loss_weight > 0.0 and r > 1:
+        low = max(0, r - config.k_bptt)
+        high = r - 1
+        if high > low:
+            gen_device = generator.device if generator is not None else torch.device("cpu")
+            aux_idx = int(torch.randint(low, high, (), generator=generator, device=gen_device).item())
+        else:
+            aux_idx = low
+    return r, aux_idx
+
+
+def sample_depths_distributed(
+    config: LoopedTransformerConfig,
+    count: int,
+    generator: torch.Generator | None = None,
+    device: torch.device | str | None = None,
+    process_group: Any = None,
+) -> list[tuple[int, int | None]]:
+    """Sample `count` `(r, aux_step_idx)` pairs on rank 0 and broadcast them in ONE collective.
+
+    Uses a single `dist.broadcast` and a single device->host transfer (`tolist()`) for all
+    `count` draws, so a training step with `grad_accum` micro-batches pays one host sync
+    instead of two per micro-batch. The draws consume `generator` in exactly the same order as
+    `count` sequential calls to `sample_depth_distributed`, so resume determinism is unchanged.
+    """
+    if count < 1:
+        raise ValueError(f"count must be >= 1, got {count}")
+    is_dist = dist.is_available() and dist.is_initialized()
+    rank = dist.get_rank(process_group) if is_dist else 0
+
+    pairs: list[tuple[int, int]] = [(0, -1)] * count
+    if rank == 0:
+        pairs = [_sample_one_on_rank0(config, generator) for _ in range(count)]
+
+    if is_dist:
+        bcast_device = _resolve_broadcast_device(device, process_group)
+        payload = torch.tensor(pairs, dtype=torch.int64, device=bcast_device)
+        dist.broadcast(payload, src=0, group=process_group)
+        pairs = [(int(r), int(a)) for r, a in payload.tolist()]  # single host sync
+
+    return [(r, (None if a < 0 else a)) for r, a in pairs]
+
+
 def sample_depth_distributed(
     config: LoopedTransformerConfig,
     generator: torch.Generator | None = None,
@@ -60,40 +116,9 @@ def sample_depth_distributed(
 
     Guarantees every rank executes the exact same loop depth `r` (preventing NCCL deadlocks).
     """
-    is_dist = dist.is_available() and dist.is_initialized()
-    rank = dist.get_rank(process_group) if is_dist else 0
-
-    r = 0
-    aux_idx = -1
-    if rank == 0:
-        r = sample_lognormal_poisson(
-            r_mean=config.r_mean,
-            r_sigma=config.r_sigma,
-            r_min=config.r_min,
-            r_max=config.r_max,
-            generator=generator,
-        )
-        if config.aux_depth_loss_weight > 0.0 and r > 1:
-            low = max(0, r - config.k_bptt)
-            high = r - 1
-            if high > low:
-                gen_device = generator.device if generator is not None else torch.device("cpu")
-                aux_idx = int(
-                    torch.randint(
-                        low, high, (), generator=generator, device=gen_device
-                    ).item()
-                )
-            else:
-                aux_idx = low
-
-    if is_dist:
-        bcast_device = _resolve_broadcast_device(device, process_group)
-        payload = torch.tensor([r, aux_idx], dtype=torch.int64, device=bcast_device)
-        dist.broadcast(payload, src=0, group=process_group)
-        r = int(payload[0].item())
-        aux_idx = int(payload[1].item())
-
-    return r, (None if aux_idx < 0 else aux_idx)
+    return sample_depths_distributed(
+        config, 1, generator=generator, device=device, process_group=process_group
+    )[0]
 
 
 def sample_depth(

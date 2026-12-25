@@ -72,8 +72,26 @@ def estimate_tbptt_step_flops(
     bwd_flops = 2 * model.estimate_flops(batch_size=batch_size, seq_len=seq_len, num_steps=bwd_steps)
     aux_flops = 0
     if has_aux:
-        aux_flops = 3 * model.estimate_flops(batch_size=batch_size, seq_len=seq_len, num_steps=1)
+        # The auxiliary loss only adds one extra Coda + lm_head pass (fwd + 2x bwd) on an
+        # intermediate Core state. Prelude and Core steps are already counted above; charging
+        # a whole extra model pass here over-counted MFU by several percent.
+        aux_flops = 3 * _coda_head_flops(model, batch_size=batch_size, seq_len=seq_len)
     return int(fwd_flops + bwd_flops + aux_flops)
+
+
+def _coda_head_flops(model: PreludeCoreCodaLM, batch_size: int, seq_len: int) -> int:
+    """Forward FLOPs of the Coda stack plus `lm_head` (mirrors `PreludeCoreCodaLM.estimate_flops`)."""
+    cfg = model.config
+    # est(num_steps=0) = (prelude + coda) block FLOPs + lm_head; est(1)-est(0) is one Core step.
+    # Isolate the per-block FLOPs from a depth-only difference so this stays consistent with
+    # `estimate_flops` without duplicating its per-layer formula.
+    total_layers = cfg.prelude_layers + cfg.coda_layers
+    f0 = model.estimate_flops(batch_size=batch_size, seq_len=seq_len, num_steps=0)
+    lm_head = 2 * batch_size * seq_len * cfg.d_model * cfg.vocab_size
+    if total_layers == 0:
+        return int(lm_head)
+    block = (f0 - lm_head) / total_layers
+    return int(cfg.coda_layers * block + lm_head)
 
 
 def check_contraction_health(

@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -135,6 +137,141 @@ def run_cli(
         messages.append({"role": "assistant", "content": "".join(reply_parts)})
 
 
+class RequestError(ValueError):
+    """Client error that maps to an HTTP 4xx JSON response."""
+
+    def __init__(self, message: str, status: int = 400, code: str = "invalid_request_error") -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+_VALID_ROLES = ("system", "user", "assistant")
+MAX_BODY_BYTES = 1 << 20  # 1 MiB request body cap.
+MAX_MESSAGES = 256
+MAX_TAU = 10.0
+MAX_TEMPERATURE = 5.0
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _opt_int(payload: dict[str, Any], key: str, lo: int, hi: int) -> int | None:
+    value = payload.get(key)
+    if value is None:
+        return None
+    if not _is_int(value):
+        raise RequestError(f"'{key}' must be an integer, got {type(value).__name__}")
+    if not lo <= value <= hi:
+        raise RequestError(f"'{key}' must be in [{lo}, {hi}], got {value}")
+    return int(value)
+
+
+def _opt_float(payload: dict[str, Any], key: str, lo: float, hi: float) -> float | None:
+    value = payload.get(key)
+    if value is None:
+        return None
+    if not _is_number(value):
+        raise RequestError(f"'{key}' must be a finite number")
+    if not lo <= value <= hi:
+        raise RequestError(f"'{key}' must be in [{lo:g}, {hi:g}], got {value}")
+    return float(value)
+
+
+def parse_chat_request(
+    payload: Any,
+    *,
+    engine: CDBStreamingEngine,
+    default_max_new_tokens: int,
+    default_temperature: float,
+    default_top_p: float,
+    max_tokens_limit: int,
+) -> dict[str, Any]:
+    """Validate an OpenAI-style chat payload; raise ``RequestError`` (HTTP 400) on any problem."""
+    if not isinstance(payload, dict):
+        raise RequestError("JSON body must be an object")
+
+    messages = payload.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise RequestError("'messages' must be a non-empty list")
+    if len(messages) > MAX_MESSAGES:
+        raise RequestError(f"'messages' may contain at most {MAX_MESSAGES} entries")
+    clean_messages: list[dict[str, str]] = []
+    for i, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            raise RequestError(f"messages[{i}] must be an object")
+        role = msg.get("role")
+        if not isinstance(role, str) or role not in _VALID_ROLES:
+            raise RequestError(f"messages[{i}].role must be one of {list(_VALID_ROLES)}")
+        content = msg.get("content")
+        if not isinstance(content, str):
+            raise RequestError(f"messages[{i}].content must be a string")
+        entry = {"role": role, "content": content}
+        thinking = msg.get("thinking")
+        if thinking is not None:
+            if not isinstance(thinking, str) or role != "assistant":
+                raise RequestError(f"messages[{i}].thinking must be a string on assistant messages")
+            entry["thinking"] = thinking
+        clean_messages.append(entry)
+
+    if "max_tokens" in payload and payload["max_tokens"] is not None:
+        max_tokens = _opt_int(payload, "max_tokens", 1, max_tokens_limit)
+    else:
+        max_tokens = _opt_int(payload, "max_new_tokens", 1, max_tokens_limit)
+    if max_tokens is None:
+        max_tokens = min(int(default_max_new_tokens), max_tokens_limit)
+
+    temperature = _opt_float(payload, "temperature", 0.0, MAX_TEMPERATURE)
+    top_p = _opt_float(payload, "top_p", 0.0, 1.0)
+    tau = _opt_float(payload, "tau", 0.0, MAX_TAU)
+    r_max = _opt_int(payload, "r_max", engine.r_min, engine.r_max)
+    seed = _opt_int(payload, "seed", -(2**63), 2**63 - 1)
+
+    stream = payload.get("stream", False)
+    if stream is None:
+        stream = False
+    if not isinstance(stream, bool):
+        raise RequestError("'stream' must be a boolean")
+
+    return {
+        "messages": clean_messages,
+        "max_tokens": max_tokens,
+        "temperature": default_temperature if temperature is None else temperature,
+        "top_p": default_top_p if top_p is None else top_p,
+        "tau": tau,
+        "r_max": r_max,
+        "seed": seed,
+        "stream": stream,
+    }
+
+
+def _usage(stats: Any) -> dict[str, int]:
+    return {
+        "prompt_tokens": stats.prompt_tokens,
+        "completion_tokens": stats.completion_tokens,
+        "total_tokens": stats.prompt_tokens + stats.completion_tokens,
+    }
+
+
+def _depth_stats(stats: Any) -> dict[str, Any]:
+    return {
+        "mean_depth": stats.mean_depth,
+        "min_depth": stats.min_depth,
+        "max_depth": stats.max_depth,
+        "tok_s": stats.tok_s,
+        "elapsed_s": stats.elapsed_s,
+    }
+
+
+def _openai_finish_reason(reason: str) -> str:
+    return reason if reason in ("stop", "length") else "length"
+
+
 def create_http_server(
     engine: CDBStreamingEngine,
     *,
@@ -143,11 +280,53 @@ def create_http_server(
     default_max_new_tokens: int = 256,
     default_temperature: float = 0.7,
     default_top_p: float = 0.9,
+    max_tokens_limit: int | None = None,
+    max_queue: int = 4,
+    queue_timeout_s: float = 30.0,
+    request_timeout_s: float = 120.0,
+    socket_timeout_s: float = 30.0,
+    model_name: str = "looped-tf-cdb",
 ) -> ThreadingHTTPServer:
-    """Create a stdlib ``ThreadingHTTPServer`` exposing ``GET /health`` and ``POST /v1/chat/completions``."""
-    lock = threading.Lock()
+    """Create a stdlib ``ThreadingHTTPServer`` exposing ``GET /health`` and ``POST /v1/chat/completions``.
+
+    Generation is serialized on one engine. At most ``max_queue`` requests may wait for it, each
+    for at most ``queue_timeout_s`` (HTTP 429 when the queue is full, 503 on wait timeout), and a
+    running request is cut off after ``request_timeout_s``. ``/health`` never takes the lock.
+    """
+    token_limit = int(max_tokens_limit) if max_tokens_limit is not None else int(
+        engine.model.config.max_seq_len
+    )
+    if token_limit < 1:
+        raise ValueError(f"max_tokens_limit must be >= 1, got {max_tokens_limit}")
+    if not _is_int(max_queue) or max_queue < 0:
+        raise ValueError(f"max_queue must be an integer >= 0, got {max_queue!r}")
+    if not _is_number(queue_timeout_s) or queue_timeout_s < 0:
+        raise ValueError(f"queue_timeout_s must be a finite number >= 0, got {queue_timeout_s!r}")
+    if not _is_number(request_timeout_s) or request_timeout_s < 0:
+        raise ValueError(f"request_timeout_s must be a finite number >= 0, got {request_timeout_s!r}")
+    if not _is_number(socket_timeout_s) or socket_timeout_s <= 0:
+        raise ValueError(f"socket_timeout_s must be a finite number > 0, got {socket_timeout_s!r}")
+    queue_timeout = float(queue_timeout_s)
+    gen_lock = threading.Lock()
+    state_lock = threading.Lock()
+    waiting = 0
+
+    def acquire_slot() -> str:
+        nonlocal waiting
+        with state_lock:
+            if gen_lock.acquire(blocking=False):
+                return "ok"
+            if waiting >= max_queue:
+                return "full"
+            waiting += 1
+        got = gen_lock.acquire(timeout=queue_timeout)
+        with state_lock:
+            waiting -= 1
+        return "ok" if got else "timeout"
 
     class _ChatHandler(BaseHTTPRequestHandler):
+        timeout = socket_timeout_s
+
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             del format, args
 
@@ -156,11 +335,27 @@ def create_http_server(
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
+            self.close_connection = True
+
+        def _send_error_json(self, status: int, message: str, code: str = "invalid_request_error") -> None:
+            self._send_json(status, {"error": {"message": message, "type": code, "code": status}})
+
+        def send_error(  # type: ignore[override]
+            self, code: int, message: str | None = None, explain: str | None = None
+        ) -> None:
+            del explain
+            try:
+                self._send_error_json(code, message or self.responses.get(code, ("error",))[0])
+            except OSError:
+                self.close_connection = True
 
         def do_GET(self) -> None:  # noqa: N802
-            if self.path.rstrip("/") == "/health":
+            if self.path.split("?", 1)[0].rstrip("/") == "/health":
+                with state_lock:
+                    queued = waiting
                 self._send_json(
                     200,
                     {
@@ -170,138 +365,194 @@ def create_http_server(
                         "tau": engine.tau,
                         "r_min": engine.r_min,
                         "r_max": engine.r_max,
+                        "busy": gen_lock.locked(),
+                        "queued": queued,
+                        "max_queue": max_queue,
                     },
                 )
                 return
-            self._send_json(404, {"error": f"Unknown path: {self.path}"})
+            self._send_error_json(404, f"Unknown path: {self.path}", "not_found")
+
+        def _read_json_body(self) -> Any:
+            if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+                raise RequestError("Transfer-Encoding: chunked is not supported; send Content-Length")
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None:
+                raise RequestError("Content-Length header is required")
+            try:
+                content_len = int(raw_len.strip())
+            except ValueError:
+                raise RequestError(f"Invalid Content-Length: {raw_len!r}") from None
+            if content_len < 0:
+                raise RequestError(f"Invalid Content-Length: {raw_len!r}")
+            if content_len > MAX_BODY_BYTES:
+                raise RequestError(
+                    f"Request body too large ({content_len} > {MAX_BODY_BYTES} bytes)",
+                    status=413,
+                )
+            try:
+                raw_body = self.rfile.read(content_len)
+            except (TimeoutError, OSError) as exc:
+                raise RequestError(f"Could not read request body: {exc}", status=408) from None
+            if len(raw_body) != content_len:
+                raise RequestError("Request body shorter than Content-Length")
+            try:
+                return json.loads(raw_body.decode("utf-8"))
+            except (ValueError, RecursionError) as exc:  # includes UnicodeDecodeError/JSONDecodeError
+                raise RequestError(f"Invalid JSON payload: {exc}") from None
 
         def do_POST(self) -> None:  # noqa: N802
-            if self.path.rstrip("/") != "/v1/chat/completions":
-                self._send_json(404, {"error": f"Unknown path: {self.path}"})
+            if self.path.split("?", 1)[0].rstrip("/") != "/v1/chat/completions":
+                self._send_error_json(404, f"Unknown path: {self.path}", "not_found")
                 return
-
+            self._started = False
             try:
-                content_len = int(self.headers.get("Content-Length", "0"))
-                raw_body = self.rfile.read(content_len)
-                payload = json.loads(raw_body.decode("utf-8"))
-            except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                self._send_json(400, {"error": f"Invalid JSON payload: {exc}"})
-                return
-
-            if not isinstance(payload, dict):
-                self._send_json(400, {"error": "JSON body must be an object"})
-                return
-            messages = payload.get("messages")
-            if not isinstance(messages, list) or not messages:
-                self._send_json(400, {"error": "'messages' must be a non-empty list"})
-                return
-
-            try:
-                max_tokens = int(payload.get("max_tokens", payload.get("max_new_tokens", default_max_new_tokens)))
-                temperature = float(payload.get("temperature", default_temperature))
-                top_p = float(payload.get("top_p", default_top_p))
-                tau = float(payload["tau"]) if "tau" in payload and payload["tau"] is not None else None
-                r_max = int(payload["r_max"]) if "r_max" in payload and payload["r_max"] is not None else None
-                seed = int(payload["seed"]) if "seed" in payload and payload["seed"] is not None else None
-                stream = bool(payload.get("stream", True))
-            except (TypeError, ValueError) as exc:
-                self._send_json(400, {"error": f"Invalid parameter value: {exc}"})
-                return
-
-            if not stream:
-                with lock:
-                    chunks = list(
-                        engine.stream_chat(
-                            messages,
-                            max_new_tokens=max_tokens,
-                            temperature=temperature,
-                            top_p=top_p,
-                            tau=tau,
-                            r_max=r_max,
-                            seed=seed,
-                        )
+                payload = self._read_json_body()
+                req = parse_chat_request(
+                    payload,
+                    engine=engine,
+                    default_max_new_tokens=default_max_new_tokens,
+                    default_temperature=default_temperature,
+                    default_top_p=default_top_p,
+                    max_tokens_limit=token_limit,
+                )
+                slot = acquire_slot()
+                if slot == "full":
+                    self._send_error_json(429, "Server busy: request queue is full", "rate_limit_error")
+                    return
+                if slot == "timeout":
+                    self._send_error_json(
+                        503, "Server busy: timed out waiting for the generation slot", "server_busy"
                     )
-                    stats = engine.last_stats
+                    return
+                try:
+                    self._generate(req)
+                finally:
+                    gen_lock.release()
+            except RequestError as exc:
+                if not self._started:
+                    self._send_error_json(exc.status, str(exc), exc.code)
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                self.close_connection = True
+            except Exception as exc:  # noqa: BLE001 - never drop the connection silently
+                if not self._started:
+                    try:
+                        self._send_error_json(500, f"Internal error: {type(exc).__name__}: {exc}", "server_error")
+                    except OSError:
+                        self.close_connection = True
+                else:
+                    self.close_connection = True
+
+        def _generate(self, req: dict[str, Any]) -> None:
+            """Run generation (lock held) and write the response."""
+            created = int(time.time())
+            cmpl_id = f"chatcmpl-cdb-{uuid.uuid4().hex[:24]}"
+            deadline = time.perf_counter() + request_timeout_s
+            gen = engine.stream_chat(
+                req["messages"],
+                max_new_tokens=req["max_tokens"],
+                temperature=req["temperature"],
+                top_p=req["top_p"],
+                tau=req["tau"],
+                r_max=req["r_max"],
+                seed=req["seed"],
+                deadline=deadline,
+            )
+
+            if not req["stream"]:
+                try:
+                    try:
+                        chunks = list(gen)
+                    except ValueError as exc:
+                        raise RequestError(str(exc)) from None
+                finally:
+                    gen.close()
+                stats = engine.last_stats
                 assert stats is not None
                 full_text = "".join(c.text for c in chunks)
                 self._send_json(
                     200,
                     {
-                        "id": f"chatcmpl-cdb-{int(time.time() * 1000)}",
+                        "id": cmpl_id,
                         "object": "chat.completion",
+                        "created": created,
+                        "model": model_name,
                         "choices": [
                             {
                                 "index": 0,
                                 "message": {"role": "assistant", "content": full_text},
-                                "finish_reason": stats.finish_reason,
+                                "finish_reason": _openai_finish_reason(stats.finish_reason),
                             }
                         ],
                         "tokens": [c.token_id for c in chunks],
                         "depths": [c.exit_depth for c in chunks],
-                        "usage": {
-                            "prompt_tokens": stats.prompt_tokens,
-                            "completion_tokens": stats.completion_tokens,
-                            "total_tokens": stats.prompt_tokens + stats.completion_tokens,
-                        },
-                        "depth_stats": {
-                            "mean_depth": stats.mean_depth,
-                            "min_depth": stats.min_depth,
-                            "max_depth": stats.max_depth,
-                            "tok_s": stats.tok_s,
-                            "elapsed_s": stats.elapsed_s,
-                        },
+                        "usage": _usage(stats),
+                        "depth_stats": {**_depth_stats(stats), "timed_out": stats.finish_reason == "timeout"},
                     },
                 )
                 return
 
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "close")
-            self.end_headers()
+            def frame(delta: dict[str, Any], finish: str | None, **extra: Any) -> bytes:
+                event = {
+                    "id": cmpl_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+                    **extra,
+                }
+                return f"data: {json.dumps(event)}\n\n".encode("utf-8")
 
-            with lock:
+            # Pull the first chunk before committing to a 200 so engine-side ValueErrors can still be a 400.
+            it = iter(gen)
+            try:
+                try:
+                    first = next(it, None)
+                except ValueError as exc:
+                    raise RequestError(str(exc)) from None
+
+                self._started = True
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                self.wfile.write(frame({"role": "assistant", "content": ""}, None))
+
                 depth_sum = 0
                 count = 0
-                for chunk in engine.stream_chat(
-                    messages,
-                    max_new_tokens=max_tokens,
-                    temperature=temperature,
-                    top_p=top_p,
-                    tau=tau,
-                    r_max=r_max,
-                    seed=seed,
-                ):
+                chunk = first
+                while chunk is not None:
                     count += 1
                     depth_sum += chunk.exit_depth
-                    event = {
-                        "token": chunk.text,
-                        "token_id": chunk.token_id,
-                        "depth": chunk.exit_depth,
-                        "mean_depth": round(depth_sum / count, 4),
-                    }
-                    self.wfile.write(f"data: {json.dumps(event)}\n\n".encode("utf-8"))
-                    self.wfile.flush()
-                stats = engine.last_stats
+                    if chunk.text:
+                        self.wfile.write(
+                            frame(
+                                {"content": chunk.text},
+                                None,
+                                cdb={
+                                    "token_id": chunk.token_id,
+                                    "depth": chunk.exit_depth,
+                                    "mean_depth": round(depth_sum / count, 4),
+                                },
+                            )
+                        )
+                        self.wfile.flush()
+                    chunk = next(it, None)
+            finally:
+                gen.close()
 
+            stats = engine.last_stats
             assert stats is not None
-            final_event = {
-                "done": True,
-                "finish_reason": stats.finish_reason,
-                "usage": {
-                    "prompt_tokens": stats.prompt_tokens,
-                    "completion_tokens": stats.completion_tokens,
-                    "total_tokens": stats.prompt_tokens + stats.completion_tokens,
-                },
-                "depth_stats": {
-                    "mean_depth": stats.mean_depth,
-                    "min_depth": stats.min_depth,
-                    "max_depth": stats.max_depth,
-                    "tok_s": stats.tok_s,
-                    "elapsed_s": stats.elapsed_s,
-                },
-            }
-            self.wfile.write(f"data: {json.dumps(final_event)}\n\n".encode("utf-8"))
+            self.wfile.write(
+                frame(
+                    {},
+                    _openai_finish_reason(stats.finish_reason),
+                    usage=_usage(stats),
+                    depth_stats={**_depth_stats(stats), "timed_out": stats.finish_reason == "timeout"},
+                )
+            )
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
 
@@ -316,6 +567,7 @@ def run_http_server(
     default_max_new_tokens: int = 256,
     default_temperature: float = 0.7,
     default_top_p: float = 0.9,
+    **server_kwargs: Any,
 ) -> None:
     server = create_http_server(
         engine,
@@ -324,6 +576,7 @@ def run_http_server(
         default_max_new_tokens=default_max_new_tokens,
         default_temperature=default_temperature,
         default_top_p=default_top_p,
+        **server_kwargs,
     )
     print(
         f"Serving CDB HTTP/SSE on http://{host}:{server.server_address[1]} "
@@ -351,6 +604,10 @@ def main() -> None:
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--top-p", type=float, default=0.9)
     parser.add_argument("--max-new-tokens", type=int, default=256)
+    parser.add_argument("--max-tokens-limit", type=int, default=None, help="Per-request max_tokens cap (default: model max_seq_len).")
+    parser.add_argument("--max-queue", type=int, default=4, help="Max requests waiting for the generation slot (429 beyond).")
+    parser.add_argument("--queue-timeout", type=float, default=30.0, help="Seconds a request may wait for the slot (503 after).")
+    parser.add_argument("--request-timeout", type=float, default=120.0, help="Seconds a running request may generate before being cut off.")
     parser.add_argument("--system", type=str, default=None)
     parser.add_argument("--show-depth", action="store_true")
     parser.add_argument("--dtype", type=str, default=None, choices=["float32", "bfloat16"])
@@ -378,6 +635,10 @@ def main() -> None:
             default_max_new_tokens=args.max_new_tokens,
             default_temperature=args.temperature,
             default_top_p=args.top_p,
+            max_tokens_limit=args.max_tokens_limit,
+            max_queue=args.max_queue,
+            queue_timeout_s=args.queue_timeout,
+            request_timeout_s=args.request_timeout,
         )
     else:
         run_cli(

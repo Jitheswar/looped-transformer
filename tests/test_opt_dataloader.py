@@ -258,6 +258,9 @@ def test_chat_template_boundary_cache_and_batched_packing_parity() -> None:
         def encode(self, text: str) -> list[int]:
             return self._inner.encode(text)
 
+        def token_to_id(self, token: str) -> int | None:
+            return self._inner.token_to_id(token)
+
     mini = _MinimalTok(tok)
     assert list(pack_chat_examples(convs[:4], mini, seq_len=48, drop_last=False)) == list(
         pack_chat_examples(convs[:4], tok, seq_len=48, drop_last=False)

@@ -180,7 +180,9 @@ class RecycledFinalStateCache(BaseLoopedKVCache):
         is_uniform_end: bool = False,
         is_contiguous_slots: bool = False,
     ) -> None:
-        if self._cached_mask_key is not None and self._cached_mask_key != (position_ids, max_pos or -1):
+        key = self._cached_mask_key
+        eff_max = max_pos or -1
+        if key is not None and (key[0] is not position_ids or key[1] != eff_max):
             self._cached_mask = None
             self._cached_mask_key = None
         self._hint = (
@@ -296,7 +298,12 @@ class RecycledFinalStateCache(BaseLoopedKVCache):
 
             if q_len == 1 and is_uniform_end:
                 return k_view, v_view, None
-            if use_hint and self._cached_mask_key == (position_ids, max_pos):
+            if (
+                use_hint
+                and self._cached_mask_key is not None
+                and self._cached_mask_key[0] is position_ids
+                and self._cached_mask_key[1] == max_pos
+            ):
                 return k_view, v_view, self._cached_mask
 
             mask = _build_main_causal_mask(
@@ -382,6 +389,8 @@ class CopyOnExitCache(BaseLoopedKVCache):
         self._last_scratch_len = torch.zeros(
             (self.num_scratch_layers, batch_size), device=self.device, dtype=torch.long
         )
+        self._scratch_dirty = torch.zeros((batch_size,), device=self.device, dtype=torch.bool)
+        self._last_scratch_was_full = False
         self._arange = torch.arange(self.max_seq_len, device=self.device, dtype=torch.long)
 
     def _get_arange(self, length: int, device: torch.device) -> Tensor:
@@ -413,6 +422,8 @@ class CopyOnExitCache(BaseLoopedKVCache):
         self.k_scratch.zero_()
         self.v_scratch.zero_()
         self._last_scratch_len.zero_()
+        self._scratch_dirty.zero_()
+        self._last_scratch_was_full = False
 
     def update(
         self,
@@ -473,13 +484,17 @@ class CopyOnExitCache(BaseLoopedKVCache):
             self.k_scratch[s_idx, :, :, :q_len, :] = k
             self.v_scratch[s_idx, :, :, :q_len, :] = v
             self._last_scratch_len[s_idx] = q_len
+            self._scratch_dirty.fill_(True)
+            self._last_scratch_was_full = True
         else:
             self.k_scratch[s_idx, slots, :, :q_len, :] = k
             self.v_scratch[s_idx, slots, :, :q_len, :] = v
             self._last_scratch_len[s_idx, slots] = q_len
+            self._scratch_dirty[slots] = True
+            self._last_scratch_was_full = False
 
         if is_ragged:
-            # Main prefix covers strictly prior positions j < pos[b, 0].
+            # Main prefix covers strictly prior positions not duplicated in causal scratch.
             prefix_len = int(pos.max().item())
             if prefix_len == 0:
                 if q_len == 1:
@@ -495,12 +510,30 @@ class CopyOnExitCache(BaseLoopedKVCache):
             v_all = torch.cat([v_pre, v], dim=2)
 
             p_idx = self._get_arange(prefix_len, k.device)
-            # Each query sees main positions strictly before its own position.
-            pre_mask = p_idx.view(1, 1, 1, prefix_len) < pos.unsqueeze(1).unsqueeze(-1)
             q_idx = self._get_arange(q_len, k.device)
             scr_mask = (q_idx.view(1, 1, 1, q_len) <= q_idx.view(1, 1, q_len, 1)).expand(
                 bsz, 1, q_len, q_len
             )
+            if q_len == 1:
+                pre_mask = p_idx.view(1, 1, 1, prefix_len) < pos.unsqueeze(1).unsqueeze(-1)
+            elif bool((pos[:, 1:] == pos[:, :-1] + 1).all().item()):
+                # Contiguous ascending chunk [start_b, ..., start_b + q_len - 1]:
+                # attend to main cache strictly before start_b so scratch positions aren't doubled.
+                pre_mask = (
+                    p_idx.view(1, 1, 1, prefix_len) < pos[:, :1].unsqueeze(1).unsqueeze(-1)
+                ).expand(bsz, 1, q_len, prefix_len)
+            else:
+                # Non-contiguous ragged positions: exclude main positions present in causal scratch.
+                pre_mask = p_idx.view(1, 1, 1, prefix_len) < pos.unsqueeze(1).unsqueeze(-1)
+                in_scr = torch.zeros((bsz, q_len, prefix_len), device=k.device, dtype=torch.bool)
+                valid_s = (pos >= 0) & (pos < prefix_len)
+                safe_pos = pos.clamp(0, prefix_len - 1)
+                for s in range(q_len):
+                    mask_s = valid_s[:, s]
+                    if mask_s.any():
+                        b_idx = torch.arange(bsz, device=k.device)[mask_s]
+                        in_scr[b_idx, s:, safe_pos[mask_s, s]] = True
+                pre_mask = pre_mask & ~in_scr.unsqueeze(1)
             return k_all, v_all, torch.cat([pre_mask, scr_mask], dim=-1)
 
         # Uniform positions.
@@ -535,17 +568,43 @@ class CopyOnExitCache(BaseLoopedKVCache):
         if pos.ndim == 1:
             q_len = pos.shape[0]
             if slot_indices is None:
+                if not self._last_scratch_was_full or not bool(self._scratch_dirty.all().item()):
+                    raise ValueError(
+                        "CopyOnExitCache.commit_exit requires explicit slot_indices when "
+                        "not all cache slots were written by the latest scratch update"
+                    )
                 slots = torch.arange(self.max_batch_size, device=self.device, dtype=torch.long)
             else:
                 slots = slot_indices.to(device=self.device, dtype=torch.long)
+                if slots.ndim != 1:
+                    raise ValueError(
+                        f"slot_indices must be 1D, got shape {tuple(slots.shape)}"
+                    )
             bsz = slots.shape[0]
             pos_2d = pos.unsqueeze(0).expand(bsz, q_len)
         elif pos.ndim == 2:
             bsz, q_len = pos.shape
+            if slot_indices is None and (
+                not self._last_scratch_was_full
+                or bsz != self.max_batch_size
+                or not bool(self._scratch_dirty.all().item())
+            ):
+                raise ValueError(
+                    "CopyOnExitCache.commit_exit requires explicit slot_indices when "
+                    "not all cache slots were written by the latest scratch update"
+                )
             slots = _resolve_slots(slot_indices, bsz, self.max_batch_size, self.device)
             pos_2d = pos
         else:
             raise ValueError(f"position_ids must be 1D or 2D, got shape {tuple(pos.shape)}")
+
+        if self.num_scratch_layers > 0 and bsz > 0:
+            min_written = int(self._last_scratch_len[:, slots].min().item())
+            if min_written < q_len:
+                raise ValueError(
+                    f"CopyOnExitCache.commit_exit requested q_len={q_len} but slot scratch "
+                    f"only holds {min_written} token(s)"
+                )
 
         row_idx = slots.unsqueeze(1).expand(bsz, q_len)
         for s_idx in range(self.num_scratch_layers):
@@ -554,6 +613,8 @@ class CopyOnExitCache(BaseLoopedKVCache):
             v_src = self.v_scratch[s_idx, slots, :, :q_len, :].permute(0, 2, 1, 3)
             self.k_cache[main_idx].permute(0, 2, 1, 3)[row_idx, pos_2d] = k_src
             self.v_cache[main_idx].permute(0, 2, 1, 3)[row_idx, pos_2d] = v_src
+        self._scratch_dirty[slots] = False
+        self._last_scratch_was_full = False
 
 
 class ExactDepthCache(BaseLoopedKVCache):

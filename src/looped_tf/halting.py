@@ -120,7 +120,8 @@ def adaptive_halting_step(
 
     final_logits = model.run_coda(final_states, position_ids=position_ids, kv_cache=kv_cache)
     if kv_cache is not None and position_ids is not None:
-        kv_cache.commit_exit(position_ids=position_ids)
+        slot_idx = torch.arange(bsz, device=device, dtype=torch.long)
+        kv_cache.commit_exit(slot_indices=slot_idx, position_ids=position_ids)
 
     return AdaptiveHaltingOutput(
         logits=final_logits,
@@ -292,6 +293,7 @@ class ContinuousDepthBatcher:
         prelude_batch_sizes: list[int] = []
         coda_batch_sizes: list[int] = []
         total_core_token_steps = 0
+        padded_core_slots_in_loop = 0
         hint_dirty = True
 
         def _set_cache_hint(
@@ -470,6 +472,8 @@ class ContinuousDepthBatcher:
 
                 b_act = active_s.shape[0]
                 total_core_token_steps += b_act
+                # Measure any inactive/already-finished slots mistakenly kept in active Core batch.
+                padded_core_slots_in_loop += sum(1 for d in active_depths if d >= self.r_max)
                 slots_arg = active_cache_slots if cache is not None else None
                 if hint_dirty:
                     _set_cache_hint(active_pos, slots_arg, active_pos_list, active_slots_list)
@@ -707,11 +711,13 @@ class ContinuousDepthBatcher:
         wall_time = time.perf_counter() - t_start
 
         assert out_logits is not None and out_depths is not None
+        sum_exit_depths = int(out_depths.sum().item())
+        padded_core_slots = max(padded_core_slots_in_loop, max(0, total_core_token_steps - sum_exit_depths))
         return CDBResult(
             logits=out_logits,
             exit_depths=out_depths,
             total_core_token_steps=total_core_token_steps,
-            padded_core_slots=0,
+            padded_core_slots=padded_core_slots,
             prelude_batch_sizes=prelude_batch_sizes,
             coda_batch_sizes=coda_batch_sizes,
             wall_time_sec=wall_time,

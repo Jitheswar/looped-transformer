@@ -33,9 +33,32 @@ class RotaryEmbedding(nn.Module):
         self.register_buffer("sin_cached", torch.empty(0, dtype=torch.float32), persistent=False)
         self._build_cache(max_seq_len, device=inv_freq.device)
 
+    def _apply(self, fn, recurse: bool = True):
+        super()._apply(fn, recurse=recurse)
+        # Keep RoPE buffers in float32 even if a parent model is cast with `.to(dtype=bf16/fp16)`.
+        # Recompute `inv_freq` from `theta` so lower-precision casts cannot introduce phase drift.
+        if self.inv_freq.device.type != "meta" and (
+            self.inv_freq.dtype != torch.float32
+            or self.cos_cached.dtype != torch.float32
+            or self.sin_cached.dtype != torch.float32
+        ):
+            seq_len = (
+                self.cos_cached.shape[0]
+                if self.cos_cached.ndim == 2 and self.cos_cached.shape[0] > 0
+                else self.max_seq_len
+            )
+            self._build_cache(seq_len, device=self.inv_freq.device)
+        return self
+
     def _build_cache(self, seq_len: int, device: torch.device) -> None:
+        # Always recompute inv_freq in fp32 from theta so bf16/fp16 casts never pollute frequencies.
+        inv_freq = 1.0 / (
+            float(self.theta)
+            ** (torch.arange(0, self.head_dim, 2, device=device, dtype=torch.float32) / self.head_dim)
+        )
+        self.inv_freq = inv_freq
         t = torch.arange(seq_len, device=device, dtype=torch.float32)
-        freqs = torch.outer(t, self.inv_freq.to(device=device, dtype=torch.float32))
+        freqs = torch.outer(t, inv_freq)
         emb = torch.cat([freqs, freqs], dim=-1)  # [seq_len, head_dim]
         self.cos_cached = emb.cos()
         self.sin_cached = emb.sin()

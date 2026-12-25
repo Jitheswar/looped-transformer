@@ -476,3 +476,52 @@ def test_core_norm_post_init_and_lr_mult_knobs() -> None:
     with torch.device("meta"):
         pilot_meta = PreludeCoreCodaLM(pilot_mc)
     assert 140_000_000 <= pilot_meta.num_parameters(unique_only=False) <= 165_000_000
+
+
+def test_render_report_skip_kv_cdb() -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "bench_reasoning_depth",
+        REPO_ROOT / "scripts" / "bench_reasoning_depth.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    dummy_result = {
+        "training": {
+            "task": "pointer",
+            "num_nodes": 32,
+            "params": 1000,
+            "loss_mode": "answer_only",
+            "steps_run": 100,
+            "max_steps": 100,
+            "early_stopped": False,
+            "batch_size": 8,
+            "lr": 1.0e-3,
+            "muon_lr": None,
+            "optimizer": "muon",
+            "wall_time_sec": 1.0,
+            "peak_vram_mb": 10.0,
+            "recompiles": 0,
+            "final_train_loss": 0.1,
+            "eval_r_for_id": 8,
+            "final_id_mean_acc": 0.95,
+            "final_id_accs": {"2": 0.95},
+            "k_train_range": [2, 12],
+            "r_train_cfg": {"r_mean": 8, "k_bptt": 8},
+        },
+        "extrapolation": {
+            "eval_ks": [2, 16],
+            "eval_rs": [8, 32],
+            "matrix": {"2": {"8": 0.9, "32": 0.95}, "16": {"8": 0.5, "32": 0.7}},
+            "contraction_norms": {},
+        },
+        "kv_audit": {},
+        "cdb": {},
+    }
+    report = mod.render_markdown_report([dummy_result])
+    assert "Skipped (`--skip-kv-cdb`)" in report
+    assert "### 3. Multi-Hop KV-Cache Accuracy Audit" in report
+    assert "### 4. Adaptive Halting / CDB Check" in report

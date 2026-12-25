@@ -94,6 +94,19 @@ def _resolve_tokenizer_spec(ckpt_dir: Path, tokenizer_spec: str | None) -> str:
     )
 
 
+def _restore_fp32_rope(rope: Any, device: torch.device) -> None:
+    """Recompute RoPE ``inv_freq`` in fp32 and rebuild the fp32 cos/sin tables on ``device``."""
+    head_dim = int(rope.head_dim)
+    inv_freq = 1.0 / (
+        float(rope.theta)
+        ** (torch.arange(0, head_dim, 2, dtype=torch.float32, device=device) / head_dim)
+    )
+    rope.inv_freq = inv_freq
+    rope._build_cache(int(rope.max_seq_len), device=device)
+    rope.cos_cached = rope.cos_cached.float()
+    rope.sin_cached = rope.sin_cached.float()
+
+
 def _resolve_dtype(dtype: str | torch.dtype | None, device: torch.device) -> torch.dtype:
     if isinstance(dtype, torch.dtype):
         return dtype
@@ -147,12 +160,18 @@ class CDBStreamingEngine:
         self.device = first_param.device
         self.dtype = first_param.dtype
         # Pre-warm RoPE buffers on device so inference_mode() never mutates/reallocates.
-        self.model.rope._build_cache(self.model.config.max_seq_len, device=self.device)
+        # Loading in bf16 casts the non-persistent ``inv_freq`` buffer to bf16; rebuild it in
+        # fp32 from ``theta`` first so the cos/sin tables are exact (fp32) regardless of dtype.
+        _restore_fp32_rope(self.model.rope, self.device)
 
-        stops: set[int] = {int(tokenizer.eos_id)}
-        im_end_id = tokenizer.token_to_id(IM_END_TOKEN)
-        if im_end_id is not None:
-            stops.add(int(im_end_id))
+        tok_stops = getattr(tokenizer, "stop_token_ids", None)
+        if tok_stops is not None:
+            stops: set[int] = {int(tid) for tid in tok_stops}
+        else:
+            stops = {int(tokenizer.eos_id)}
+            im_end_id = tokenizer.token_to_id(IM_END_TOKEN)
+            if im_end_id is not None:
+                stops.add(int(im_end_id))
         self.stop_token_ids: set[int] = stops
         self.last_stats: GenerationStats | None = None
 
@@ -206,8 +225,13 @@ class CDBStreamingEngine:
         r_max: int | None = None,
         seed: int | None = 42,
         stop_token_ids: set[int] | None = None,
+        deadline: float | None = None,
     ) -> Iterator[StreamChunk]:
-        """Yield ``StreamChunk(token_id, text, exit_depth)`` token-by-token via CDB."""
+        """Yield ``StreamChunk(token_id, text, exit_depth)`` token-by-token via CDB.
+
+        ``deadline`` is an absolute ``time.perf_counter()`` timestamp; generation (including
+        prompt prefill) stops with ``finish_reason="timeout"`` once it has passed.
+        """
         if max_new_tokens < 0:
             raise ValueError(f"max_new_tokens must be >= 0, got {max_new_tokens}")
         eff_tau = self.tau if tau is None else float(tau)
@@ -258,6 +282,9 @@ class CDBStreamingEngine:
         try:
             # Prefill prompt[:-1] through CDB so the final prompt token runs with full context.
             for pos, tok in enumerate(ids[:-1]):
+                if deadline is not None and time.perf_counter() > deadline:
+                    finish_reason = "timeout"
+                    return
                 batcher.run(
                     [CDBRequest(request_id=0, token_id=tok, position=pos, cache_slot=0)],
                     sync_cuda=False,
@@ -269,6 +296,9 @@ class CDBStreamingEngine:
             cur_pos = len(ids) - 1
 
             for _ in range(max_new_tokens):
+                if deadline is not None and time.perf_counter() > deadline:
+                    finish_reason = "timeout"
+                    break
                 if cur_pos >= max_seq_len:
                     finish_reason = "length"
                     break
@@ -337,6 +367,7 @@ class CDBStreamingEngine:
         r_max: int | None = None,
         seed: int | None = 42,
         add_generation_prompt: bool = True,
+        deadline: float | None = None,
     ) -> Iterator[StreamChunk]:
         """Format chat history via ChatML and stream assistant tokens with live exit depth."""
         prompt_ids = encode_chat_prompt(
@@ -352,4 +383,5 @@ class CDBStreamingEngine:
             tau=tau,
             r_max=r_max,
             seed=seed,
+            deadline=deadline,
         )

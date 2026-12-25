@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import array
+from collections import deque
 import hashlib
 import json
 from pathlib import Path
@@ -31,16 +32,100 @@ class TokenizerAdapter(LoopedTokenizer):
         self.encoding_name = encoding_name
 
 
-def _route_is_val(doc_idx: int, domain_name: str, val_ratio: float, seed: int) -> bool:
+def _route_is_val(doc: str, domain_name: str, val_ratio: float, seed: int) -> bool:
+    """Deterministically route a document to val/train by content hash.
+
+    Keying on normalized document content rather than an emission counter ensures
+    recycled or duplicate documents always land in the same split and never leak
+    between validation and training.
+    """
     if val_ratio <= 0.0:
         return False
     if val_ratio >= 1.0:
         return True
-    digest = hashlib.blake2b(
-        f"{seed}:{domain_name}:{doc_idx}".encode("utf-8"), digest_size=8
-    ).digest()
-    u = int.from_bytes(digest, "little") / float(1 << 64)
+    del domain_name  # Split depends strictly on content + seed, even across domains.
+    h = hashlib.blake2b(digest_size=8)
+    h.update(f"{seed}\0".encode("utf-8"))
+    h.update(doc.strip().encode("utf-8", errors="replace"))
+    u = int.from_bytes(h.digest(), "little") / float(1 << 64)
     return u < val_ratio
+
+
+def _split_openr1_doc(doc: str) -> tuple[str, str, str] | None:
+    """Split a formatted ``openr1_math`` doc into ``(prefix, trace, suffix)`` spans.
+
+    Matches only the outer wrapper emitted by ``format_openr1_math_row`` so any
+    stray ``<|think|>`` / ``<|/think|>`` / ``<|im_end|>`` inside the problem,
+    trace, or answer stays inside an ordinary-text span encoded with
+    ``allow_special=False``.
+    """
+    start_marker = "\n\n<|think|>\n"
+    end_marker = "\n<|/think|>"
+    s_idx = doc.find(start_marker)
+    e_idx = doc.rfind(end_marker)
+    if s_idx == -1 or e_idx == -1 or e_idx < s_idx + len(start_marker) - 1:
+        return None
+    prefix = doc[: s_idx + 2]  # includes trailing "\n\n"
+    trace = doc[s_idx + len(start_marker) - 1 : e_idx + 1]  # "\n{trace}\n" (or "\n" if empty)
+    suffix = doc[e_idx + len(end_marker) :]  # "" or "\n{final_ans}"
+    return prefix, trace, suffix
+
+
+def _encode_batch_for_pretrain(
+    dom_item: DomainSpec,
+    texts: list[str],
+    tokenizer: LoopedTokenizer,
+) -> list[list[int]]:
+    """Encode raw documents with ``allow_special=False``, inserting ``<|think|>`` / ``<|/think|>``
+    IDs explicitly only for wrapper spans of ``openr1_math`` documents.
+    """
+    if not texts:
+        return []
+    has_think_ids = tokenizer.think_start_id is not None and tokenizer.think_end_id is not None
+    if not (has_think_ids and dom_item.doc_format == "openr1_math"):
+        return tokenizer.encode_batch(texts)
+
+    results: list[list[int]] = [[] for _ in texts]
+    plain_positions: list[int] = []
+    plain_texts: list[str] = []
+    r1_entries: list[tuple[int, int, bool]] = []  # (item_pos, span_start_idx, has_suffix)
+    r1_texts: list[str] = []
+
+    for pos, doc_text in enumerate(texts):
+        spans = _split_openr1_doc(doc_text)
+        if spans is not None:
+            prefix, trace, suffix = spans
+            start = len(r1_texts)
+            r1_texts.append(prefix)
+            r1_texts.append(trace)
+            has_suffix = bool(suffix)
+            if has_suffix:
+                r1_texts.append(suffix)
+            r1_entries.append((pos, start, has_suffix))
+            continue
+        plain_positions.append(pos)
+        plain_texts.append(doc_text)
+
+    if plain_texts:
+        encoded_plain = tokenizer.encode_batch(plain_texts)
+        for pos, toks in zip(plain_positions, encoded_plain):
+            results[pos] = toks
+
+    if r1_texts:
+        assert tokenizer.think_start_id is not None and tokenizer.think_end_id is not None
+        encoded_r1 = tokenizer.encode_batch(r1_texts)
+        think_start = tokenizer.think_start_id
+        think_end = tokenizer.think_end_id
+        for pos, start, has_suffix in r1_entries:
+            toks = list(encoded_r1[start])
+            toks.append(think_start)
+            toks.extend(encoded_r1[start + 1])
+            toks.append(think_end)
+            if has_suffix:
+                toks.extend(encoded_r1[start + 2])
+            results[pos] = toks
+
+    return results
 
 
 class _ShardWriter:
@@ -207,13 +292,13 @@ def prepare_dataset(
     decontam: DecontaminationIndex | None = None
     if isinstance(decontaminate_index, DecontaminationIndex):
         decontam = decontaminate_index
-    elif decontaminate_index is not None and Path(decontaminate_index).is_file():
-        decontam = DecontaminationIndex.load(decontaminate_index)
     elif decontaminate_benchmarks:
         decontam = build_decontamination_index(
             decontaminate_benchmarks,
             cache_path=decontaminate_index,
         )
+    elif decontaminate_index is not None and Path(decontaminate_index).is_file():
+        decontam = DecontaminationIndex.load(decontaminate_index)
     elif decontaminate_index is not None:
         raise FileNotFoundError(
             f"Decontamination index not found at {decontaminate_index} and no "
@@ -228,10 +313,11 @@ def prepare_dataset(
     domain_weights = {d.name: float(p) for d, p in zip(domains, probs)}
     domain_token_counts = {d.name: 0 for d in domains}
     domain_doc_counts = {d.name: 0 for d in domains}
+    # Index-based exact token counts drive deficit-based scheduling (weighted fair queueing).
+    domain_actual_tokens = [0] * len(domains)
     docs_seen = 0
     docs_dropped_decontam = 0
 
-    rng = np.random.default_rng(seed)
     iterators = [
         iter_documents(
             d.path,
@@ -241,96 +327,136 @@ def prepare_dataset(
         )
         for d in domains
     ]
-    exhausted = [False] * len(domains)
+    src_exhausted = [False] * len(domains)
+    # Per-domain pre-tokenized buffers: encode in `encode_batch_size` chunks for throughput,
+    # while popping one document at a time using exact token counts so scheduling is both
+    # accurate from doc 0 and bit-exact across `encode_batch_size` values.
+    domain_buffers: list[deque[tuple[str, list[int], int, int]]] = [deque() for _ in domains]
+    domain_tail_seen = [0] * len(domains)
+    domain_tail_dropped = [0] * len(domains)
+    # Guard against cycling infinitely when all docs in a domain hash to val and val_tokens is full.
+    domain_val_skipped_since_write = [0] * len(domains)
+    domain_seen_in_cycle = [0] * len(domains)
 
     use_explicit_val = val_input is not None
     total_written = 0
-    hit_max_tokens = False
-    pending_docs: list[tuple[DomainSpec, str, int, int]] = []
-    pending_seen = 0
-    pending_dropped = 0
 
-    def _flush_pending() -> None:
-        nonlocal docs_seen, docs_dropped_decontam, total_written, hit_max_tokens
-        if not pending_docs:
+    def _refill_domain(dom_idx: int) -> None:
+        buf = domain_buffers[dom_idx]
+        if buf or src_exhausted[dom_idx]:
             return
-        encoded_batch = tokenizer.encode_batch([item[1] for item in pending_docs])
-        for (dom_item, _doc_item, seen_delta, dropped_delta), tokens in zip(pending_docs, encoded_batch):
-            if max_tokens is not None and total_written >= max_tokens:
-                hit_max_tokens = True
-                break
-            docs_seen += seen_delta
-            docs_dropped_decontam += dropped_delta
-            tokens.append(tokenizer.eos_id)
-            doc_num = domain_doc_counts[dom_item.name]
-            domain_doc_counts[dom_item.name] += 1
+        dom = domains[dom_idx]
+        raw_items: list[tuple[str, int, int]] = []
+        seen_acc = domain_tail_seen[dom_idx]
+        dropped_acc = domain_tail_dropped[dom_idx]
+        domain_tail_seen[dom_idx] = 0
+        domain_tail_dropped[dom_idx] = 0
 
-            route_val = (
-                not use_explicit_val
-                and _route_is_val(doc_num, dom_item.name, val_ratio, seed)
-                and (val_tokens is None or val_writer.pending_total_tokens < val_tokens)
-            )
-            if route_val:
-                val_writer.write(tokens)
-            else:
-                train_writer.write(tokens)
+        while len(raw_items) < encode_batch_size:
+            try:
+                doc = next(iterators[dom_idx])
+            except StopIteration:
+                if max_tokens is None:
+                    src_exhausted[dom_idx] = True
+                    break
+                # Stop cycling if an entire pass wrote zero docs (e.g. all docs overflowed val_tokens).
+                if domain_seen_in_cycle[dom_idx] > 0 and domain_val_skipped_since_write[dom_idx] >= domain_seen_in_cycle[dom_idx]:
+                    src_exhausted[dom_idx] = True
+                    break
+                domain_seen_in_cycle[dom_idx] = 0
+                domain_val_skipped_since_write[dom_idx] = 0
+                iterators[dom_idx] = iter_documents(
+                    dom.path,
+                    text_field=dom.text_field,
+                    data_dirs=dom.data_dirs,
+                    doc_format=dom.doc_format,
+                )
+                try:
+                    doc = next(iterators[dom_idx])
+                except StopIteration:
+                    src_exhausted[dom_idx] = True
+                    break
 
-            domain_token_counts[dom_item.name] += len(tokens)
-            total_written += len(tokens)
-        pending_docs.clear()
+            seen_acc += 1
+            domain_seen_in_cycle[dom_idx] += 1
+            if decontam is not None and decontam.is_contaminated(doc):
+                dropped_acc += 1
+                continue
+            raw_items.append((doc, seen_acc, dropped_acc))
+            seen_acc = 0
+            dropped_acc = 0
+
+        domain_tail_seen[dom_idx] = seen_acc
+        domain_tail_dropped[dom_idx] = dropped_acc
+        if not raw_items:
+            return
+        encoded = _encode_batch_for_pretrain(dom, [item[0] for item in raw_items], tokenizer)
+        for (doc_item, s_delta, d_delta), toks in zip(raw_items, encoded):
+            toks_with_eos = list(toks)
+            toks_with_eos.append(tokenizer.eos_id)
+            buf.append((doc_item, toks_with_eos, s_delta, d_delta))
 
     while True:
-        if hit_max_tokens or (max_tokens is not None and total_written >= max_tokens):
+        if max_tokens is not None and total_written >= max_tokens:
+            break
+        if (
+            not use_explicit_val
+            and val_ratio >= 1.0
+            and val_tokens is not None
+            and val_writer.pending_total_tokens >= val_tokens
+        ):
             break
 
-        if max_tokens is None:
-            active_indices = [i for i, done in enumerate(exhausted) if not done]
-            if not active_indices:
-                break
-            active_probs = probs[active_indices]
-            active_probs = active_probs / active_probs.sum()
-            d_idx = int(rng.choice(active_indices, p=active_probs))
-        else:
-            d_idx = int(rng.choice(len(domains), p=probs))
+        active_indices = [
+            i for i in range(len(domains)) if domain_buffers[i] or not src_exhausted[i]
+        ]
+        if not active_indices:
+            break
+        # Weighted fair queueing on exact written token counts:
+        # always draw from the domain furthest below its proportional token share.
+        d_idx = min(
+            active_indices,
+            key=lambda i: (domain_actual_tokens[i] / probs[i], -probs[i], i),
+        )
 
-        dom = domains[d_idx]
-        try:
-            doc = next(iterators[d_idx])
-        except StopIteration:
-            if max_tokens is None:
-                exhausted[d_idx] = True
-                continue
-            # Cycle exhausted domain when oversampling to reach max_tokens.
-            iterators[d_idx] = iter_documents(
-                dom.path,
-                text_field=dom.text_field,
-                data_dirs=dom.data_dirs,
-                doc_format=dom.doc_format,
-            )
-            try:
-                doc = next(iterators[d_idx])
-            except StopIteration:
-                exhausted[d_idx] = True
-                if all(exhausted):
-                    break
-                continue
-
-        pending_seen += 1
-        if decontam is not None and decontam.is_contaminated(doc):
-            pending_dropped += 1
+        if not domain_buffers[d_idx]:
+            _refill_domain(d_idx)
+        if not domain_buffers[d_idx]:
+            docs_seen += domain_tail_seen[d_idx]
+            docs_dropped_decontam += domain_tail_dropped[d_idx]
+            domain_tail_seen[d_idx] = 0
+            domain_tail_dropped[d_idx] = 0
             continue
 
-        pending_docs.append((dom, doc, pending_seen, pending_dropped))
-        pending_seen = 0
-        pending_dropped = 0
-        if len(pending_docs) >= encode_batch_size:
-            _flush_pending()
+        dom_item = domains[d_idx]
+        doc_item, tokens, seen_delta, dropped_delta = domain_buffers[d_idx].popleft()
+        docs_seen += seen_delta
+        docs_dropped_decontam += dropped_delta
 
-    if not hit_max_tokens:
-        _flush_pending()
-        if not hit_max_tokens:
-            docs_seen += pending_seen
-            docs_dropped_decontam += pending_dropped
+        is_val_doc = (not use_explicit_val) and _route_is_val(doc_item, dom_item.name, val_ratio, seed)
+        if is_val_doc:
+            if val_tokens is not None and val_writer.pending_total_tokens >= val_tokens:
+                # Never fall through to train once the val cap is reached; otherwise
+                # recycled or duplicate val-hashed docs leak into the training split.
+                domain_val_skipped_since_write[d_idx] += 1
+                continue
+            val_writer.write(tokens)
+        else:
+            train_writer.write(tokens)
+
+        domain_val_skipped_since_write[d_idx] = 0
+        domain_doc_counts[dom_item.name] += 1
+        n_tok = len(tokens)
+        domain_actual_tokens[d_idx] += n_tok
+        domain_token_counts[dom_item.name] += n_tok
+        total_written += n_tok
+
+    for i in range(len(domains)):
+        if not domain_buffers[i] and src_exhausted[i]:
+            docs_seen += domain_tail_seen[i]
+            docs_dropped_decontam += domain_tail_dropped[i]
+            domain_tail_seen[i] = 0
+            domain_tail_dropped[i] = 0
 
     if use_explicit_val and val_input is not None:
         val_pending: list[tuple[str, int, int]] = []

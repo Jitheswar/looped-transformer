@@ -168,3 +168,65 @@ def test_launch_hpc_script_executable_and_dry_runs(tmp_path: Path) -> None:
     )
     assert missing_ckpt.returncode != 0
 
+
+def test_config_rejects_float16_invalid_log_interval_and_unknown_yaml_keys(
+    tmp_path: Path,
+) -> None:
+    from looped_tf import TrainConfig
+
+    with pytest.raises(ValueError, match="float16"):
+        TrainConfig(dtype="float16")
+
+    for bad_interval in (0, -1, True):
+        with pytest.raises(ValueError, match="log_interval"):
+            TrainConfig(log_interval=bad_interval)  # type: ignore[arg-type]
+
+    nested_bad_train = tmp_path / "nested_bad_train.yaml"
+    nested_bad_train.write_text(
+        yaml.safe_dump({"model": {"d_model": 64, "n_heads": 4, "n_kv_heads": 2}, "train": {"grad_acum": 2}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="grad_acum"):
+        load_yaml_config(nested_bad_train)
+
+    nested_bad_model = tmp_path / "nested_bad_model.yaml"
+    nested_bad_model.write_text(
+        yaml.safe_dump({"model": {"d_modl": 64}, "train": {"batch_size": 2}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="d_modl"):
+        load_yaml_config(nested_bad_model)
+
+    nested_bad_top = tmp_path / "nested_bad_top.yaml"
+    nested_bad_top.write_text(
+        yaml.safe_dump({"model": {}, "train": {}, "typo_section": {}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="typo_section"):
+        load_yaml_config(nested_bad_top)
+
+    flat_bad = tmp_path / "flat_bad.yaml"
+    flat_bad.write_text(
+        yaml.safe_dump({"d_model": 64, "n_heads": 4, "n_kv_heads": 2, "bogus_key": 123}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="bogus_key"):
+        load_yaml_config(flat_bad)
+
+    cli_res = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPTS_DIR / "train.py"),
+            "--config",
+            str(REPO_ROOT / "configs" / "tiny_debug.yaml"),
+            "--log-interval",
+            "0",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert cli_res.returncode != 0
+    assert "log_interval" in cli_res.stderr
+

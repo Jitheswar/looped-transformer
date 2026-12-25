@@ -11,7 +11,9 @@ import yaml
 
 VALID_KV_CACHE_MODES = frozenset({"recycled", "copy_on_exit", "exact_depth"})
 VALID_STRATEGIES = frozenset({"single", "ddp", "fsdp"})
-VALID_DTYPES = frozenset({"float32", "bfloat16", "float16"})
+# Training supports fp32 or bf16 autocast only. fp16 would require a GradScaler (and Muon/FSDP
+# have no loss-scaling path), so it is rejected rather than silently training unscaled.
+VALID_DTYPES = frozenset({"float32", "bfloat16"})
 VALID_OPTIMIZERS = frozenset({"adamw", "muon"})
 VALID_HALTING_PROBES = frozenset({"coda", "logit_lens"})
 
@@ -178,6 +180,9 @@ class LoopedTransformerConfig:
         return model_cfg
 
 
+_TRAIN_ALIASES = ("micro_batch_size", "total_steps")
+
+
 @dataclass
 class TrainConfig:
     """Training hyperparameters loaded alongside LoopedTransformerConfig."""
@@ -225,8 +230,15 @@ class TrainConfig:
             raise ValueError(f"seq_len must be >= 1, got {self.seq_len}")
         if self.lr <= 0:
             raise ValueError(f"lr must be > 0, got {self.lr}")
+        if self.dtype == "float16":
+            raise ValueError(
+                "dtype 'float16' is not supported for training (no GradScaler / loss scaling is "
+                f"wired); use one of {sorted(VALID_DTYPES)}"
+            )
         if self.dtype not in VALID_DTYPES:
             raise ValueError(f"dtype must be one of {sorted(VALID_DTYPES)}, got {self.dtype!r}")
+        if isinstance(self.log_interval, bool) or not isinstance(self.log_interval, int) or self.log_interval < 1:
+            raise ValueError(f"log_interval must be a positive integer, got {self.log_interval!r}")
         if self.distributed_strategy not in VALID_STRATEGIES:
             raise ValueError(
                 f"distributed_strategy must be one of {sorted(VALID_STRATEGIES)}, "
@@ -294,16 +306,34 @@ class TrainConfig:
 def load_yaml_config(path: str | Path) -> tuple[LoopedTransformerConfig, TrainConfig]:
     """Load `(LoopedTransformerConfig, TrainConfig)` from a YAML file.
 
-    Supports either nested (`model:` / `train:`) or flat YAML schemas.
+    Supports either nested (`model:` / `train:`) or flat YAML schemas. Unknown keys are
+    rejected (a typo such as `grad_acum` must not silently fall back to a default).
     """
     with Path(path).open("r", encoding="utf-8") as f:
         raw = yaml.safe_load(f) or {}
     if not isinstance(raw, dict):
         raise ValueError(f"Expected YAML mapping in {path}")
+    model_names = {f.name for f in fields(LoopedTransformerConfig)}
+    train_names = {f.name for f in fields(TrainConfig)} | set(_TRAIN_ALIASES)
     if "model" in raw or "train" in raw:
+        extra_top = sorted(set(raw) - {"model", "train"})
+        if extra_top:
+            raise ValueError(f"Unknown top-level YAML keys in {path}: {extra_top}")
         model_raw = raw.get("model") or {}
         train_raw = raw.get("train") or {}
+        for section, sec_raw in (("model", model_raw), ("train", train_raw)):
+            if not isinstance(sec_raw, dict):
+                raise ValueError(f"YAML section '{section}' in {path} must be a mapping")
+        unknown_model = sorted(set(model_raw) - model_names)
+        unknown_train = sorted(set(train_raw) - train_names)
+        if unknown_model:
+            raise ValueError(f"Unknown keys in YAML 'model' section of {path}: {unknown_model}")
+        if unknown_train:
+            raise ValueError(f"Unknown keys in YAML 'train' section of {path}: {unknown_train}")
     else:
         model_raw = raw
         train_raw = raw
+        unknown = sorted(set(raw) - model_names - train_names)
+        if unknown:
+            raise ValueError(f"Unknown keys in YAML {path}: {unknown}")
     return LoopedTransformerConfig.from_dict(model_raw), TrainConfig.from_dict(train_raw)

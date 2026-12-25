@@ -261,17 +261,20 @@ def test_launch_hpc_env_and_data_dir_preflight(tmp_path: Path) -> None:
     assert bad_pilot.returncode != 0
     assert "Missing dataset metadata" in bad_pilot.stderr
 
-    # SFT dry-run does not require pretraining shards meta.json.
+    # SFT dry-run does not require pretraining shards meta.json and emits valid sft.py CLI flags.
     fake_ckpt = tmp_path / "ckpt"
     fake_ckpt.mkdir()
+    fake_train = tmp_path / "train.jsonl"
+    fake_train.write_text("", encoding="utf-8")
     sft_ok = subprocess.run(
         [
             "bash",
             str(launch_sh),
             "sft",
             str(fake_ckpt),
-            "--data-dir",
-            str(tmp_path / "no_shards"),
+            "--train-jsonl",
+            str(fake_train),
+            "--no-packing",
             "--dry-run",
         ],
         cwd=str(REPO_ROOT),
@@ -283,3 +286,31 @@ def test_launch_hpc_env_and_data_dir_preflight(tmp_path: Path) -> None:
     assert "TORCH_NCCL_ASYNC_ERROR_HANDLING=1" in sft_ok.stdout
     assert "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True" in sft_ok.stdout
     assert "TOKENIZERS_PARALLELISM=false" in sft_ok.stdout
+    assert "--data-dir" not in sft_ok.stdout
+    assert "--train-jsonl" in sft_ok.stdout
+    assert "--no-packing" in sft_ok.stdout
+
+    # Verify scripts/sft.py actually accepts every flag emitted after `scripts/sft.py`.
+    cmd_line = sft_ok.stdout.strip().splitlines()[-1]
+    assert "scripts/sft.py " in cmd_line
+    sft_args = cmd_line.split("scripts/sft.py ", 1)[1].split()
+    check_parse = subprocess.run(
+        [
+            str(REPO_ROOT / ".venv" / "bin" / "python"),
+            "-c",
+            (
+                "import sys, importlib.util, unittest.mock; "
+                "spec = importlib.util.spec_from_file_location('sft_mod', 'scripts/sft.py'); "
+                "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
+                "sys.argv = ['scripts/sft.py'] + sys.argv[1:]; "
+                "unittest.mock.patch.object(m, 'run_sft', return_value=None).start(); "
+                "m.main()"
+            ),
+            *sft_args,
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert check_parse.returncode == 0, f"sft.py rejected emitted CLI args {sft_args}:\n{check_parse.stderr}"

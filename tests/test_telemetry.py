@@ -123,3 +123,56 @@ def test_contraction_health_warnings_on_degenerate_trajectories(caplog: pytest.L
     nan_traj = [0.5, float("nan"), 0.1]
     warns = check_contraction_health(nan_traj)
     assert any("CONTRACTION_NONFINITE" in w for w in warns)
+
+
+def test_estimate_tbptt_step_flops_aux_counts_only_coda_head() -> None:
+    import torch
+    from looped_tf import LoopedTransformerConfig, PreludeCoreCodaLM, estimate_tbptt_step_flops
+
+    cfg = LoopedTransformerConfig(
+        vocab_size=50304,
+        d_model=768,
+        n_heads=12,
+        n_kv_heads=4,
+        mlp_hidden_dim=2560,
+        prelude_layers=2,
+        core_layers=6,
+        coda_layers=2,
+        max_seq_len=2048,
+        use_qk_norm=True,
+        use_gated_attn=True,
+    )
+    with torch.device("meta"):
+        model = PreludeCoreCodaLM(cfg)
+    b, t = 4, 2048
+    no_aux = estimate_tbptt_step_flops(model, b, t, num_steps=16, k_bptt=8, has_aux=False)
+    with_aux = estimate_tbptt_step_flops(model, b, t, num_steps=16, k_bptt=8, has_aux=True)
+    aux_delta = with_aux - no_aux
+
+    # Aux pass only runs Coda + lm_head (fwd + 2x bwd); must be strictly smaller than
+    # 3 * estimate_flops(..., num_steps=1), which previously double-counted prelude + 1 Core step.
+    lm_head = 2 * b * t * cfg.d_model * cfg.vocab_size
+    f0 = model.estimate_flops(b, t, num_steps=0)
+    expected_coda = (f0 - lm_head) * (cfg.coda_layers / (cfg.prelude_layers + cfg.coda_layers))
+    assert aux_delta == int(3 * (expected_coda + lm_head))
+    assert aux_delta < 3 * model.estimate_flops(b, t, num_steps=1)
+
+    # Zero prelude/coda edge case -> aux delta is strictly 3 * lm_head.
+    cfg_zero = LoopedTransformerConfig(
+        vocab_size=128,
+        d_model=32,
+        n_heads=2,
+        n_kv_heads=1,
+        mlp_hidden_dim=64,
+        prelude_layers=0,
+        core_layers=1,
+        coda_layers=0,
+        max_seq_len=32,
+    )
+    with torch.device("meta"):
+        m_zero = PreludeCoreCodaLM(cfg_zero)
+    delta_zero = (
+        estimate_tbptt_step_flops(m_zero, 2, 16, num_steps=4, k_bptt=2, has_aux=True)
+        - estimate_tbptt_step_flops(m_zero, 2, 16, num_steps=4, k_bptt=2, has_aux=False)
+    )
+    assert delta_zero == 3 * (2 * 2 * 16 * 32 * 128)

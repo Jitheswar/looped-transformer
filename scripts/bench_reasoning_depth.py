@@ -1119,7 +1119,9 @@ def _diagnose_task(res: dict[str, Any]) -> list[str]:
                     f"single-token `answer_only` supervision encouraging premature fixed-point collapse, or `r_mean={train['r_train_cfg']['r_mean']}` too low relative to OOD hop count."
                 )
 
-    if kv["kv_cache_degradation_warning"]:
+    if not kv.get("rows"):
+        notes.append("**KV-Cache Integrity Audit**: Skipped (`--skip-kv-cdb`).")
+    elif kv["kv_cache_degradation_warning"]:
         notes.append(
             f"**INVESTIGATE (`KV_CACHE_DEGRADATION_WARNING`)**: `RecycledFinalStateCache` dropped accuracy "
             f"> `{kv['warn_drop_threshold'] * 100:.1f}%` vs `ExactDepthCache` on {len(kv['warnings'])} `(k, r)` cell(s). "
@@ -1132,22 +1134,25 @@ def _diagnose_task(res: dict[str, Any]) -> list[str]:
             f"`{worst_drop * 100:.2f} pp` (within the `2.0%` gate)."
         )
 
-    c_easy = cdb["cdb_coda"]["easy"]["ans_mean_depth"]
-    c_hard = cdb["cdb_coda"]["hard"]["ans_mean_depth"]
-    f_easy = cdb["adaptive_fullseq"]["easy"]["mean_depth"]
-    f_hard = cdb["adaptive_fullseq"]["hard"]["mean_depth"]
-    if c_hard > c_easy + 0.5 or f_hard > f_easy + 0.5:
-        notes.append(
-            f"**Adaptive Halting Scales with Difficulty**: `cdb:coda` `mean_depth` "
-            f"`{c_easy:.2f}` (easy) vs `{c_hard:.2f}` (hard); "
-            f"`adaptive_fullseq` `{f_easy:.2f}` (easy) vs `{f_hard:.2f}` (hard)."
-        )
+    if not (cdb.get("cdb_coda") and cdb.get("adaptive_fullseq")):
+        notes.append("**Adaptive Halting / CDB Check**: Skipped (`--skip-kv-cdb`).")
     else:
-        notes.append(
-            f"**INVESTIGATE (Flat Adaptive Depth)**: `cdb:coda` allocated `{c_easy:.2f}` vs `{c_hard:.2f}` "
-            f"and `adaptive_fullseq` allocated `{f_easy:.2f}` vs `{f_hard:.2f}` loops for easy vs hard prompts "
-            f"(check halting `tau={cdb['tau']}` and early-step KL contraction)."
-        )
+        c_easy = cdb["cdb_coda"]["easy"]["ans_mean_depth"]
+        c_hard = cdb["cdb_coda"]["hard"]["ans_mean_depth"]
+        f_easy = cdb["adaptive_fullseq"]["easy"]["mean_depth"]
+        f_hard = cdb["adaptive_fullseq"]["hard"]["mean_depth"]
+        if c_hard > c_easy + 0.5 or f_hard > f_easy + 0.5:
+            notes.append(
+                f"**Adaptive Halting Scales with Difficulty**: `cdb:coda` `mean_depth` "
+                f"`{c_easy:.2f}` (easy) vs `{c_hard:.2f}` (hard); "
+                f"`adaptive_fullseq` `{f_easy:.2f}` (easy) vs `{f_hard:.2f}` (hard)."
+            )
+        else:
+            notes.append(
+                f"**INVESTIGATE (Flat Adaptive Depth)**: `cdb:coda` allocated `{c_easy:.2f}` vs `{c_hard:.2f}` "
+                f"and `adaptive_fullseq` allocated `{f_easy:.2f}` vs `{f_hard:.2f}` loops for easy vs hard prompts "
+                f"(check halting `tau={cdb['tau']}` and early-step KL contraction)."
+            )
 
     return notes
 
@@ -1243,55 +1248,69 @@ def render_markdown_report(results: list[dict[str, Any]]) -> str:
                 norm_str = ", ".join(f"`{step}={val:.4f}`" for step, val in norms.items())
                 lines.append(f"- `k={k_str}`: {norm_str}")
 
-        lines.extend(
-            [
-                "",
-                "### 3. Multi-Hop KV-Cache Accuracy Audit",
-                "",
-                "| `k` | `r` | Uncached | ExactDepth | Recycled | Δ (Rec − Exact) | CopyOnExit | Δ (CoE − Exact) | Max Prob Diff (Rec vs Exact) | Flag |",
-                "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
-            ]
-        )
-        for row in kv["rows"]:
-            flag = "`KV_CACHE_DEGRADATION_WARNING`" if row["warning"] else "OK"
-            lines.append(
-                f"| `{row['k']}` | `{row['r']}` "
-                f"| {row['uncached_acc'] * 100:.1f}% "
-                f"| {row['exact_depth_acc'] * 100:.1f}% "
-                f"| {row['recycled_acc'] * 100:.1f}% "
-                f"| {row['delta_recycled_vs_exact'] * 100:+.1f}% "
-                f"| {row['copy_on_exit_acc'] * 100:.1f}% "
-                f"| {row['delta_coe_vs_exact'] * 100:+.1f}% "
-                f"| `{row['max_prob_diff_recycled_vs_exact']:.4f}` "
-                f"| {flag} |"
+        lines.extend(["", "### 3. Multi-Hop KV-Cache Accuracy Audit", ""])
+        if not kv.get("rows"):
+            lines.append("_Skipped (`--skip-kv-cdb`)._")
+        else:
+            lines.extend(
+                [
+                    "| `k` | `r` | Uncached | ExactDepth | Recycled | Δ (Rec − Exact) | CopyOnExit | Δ (CoE − Exact) | Max Prob Diff (Rec vs Exact) | Flag |",
+                    "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+                ]
             )
+            for row in kv["rows"]:
+                flag = "`KV_CACHE_DEGRADATION_WARNING`" if row["warning"] else "OK"
+                lines.append(
+                    f"| `{row['k']}` | `{row['r']}` "
+                    f"| {row['uncached_acc'] * 100:.1f}% "
+                    f"| {row['exact_depth_acc'] * 100:.1f}% "
+                    f"| {row['recycled_acc'] * 100:.1f}% "
+                    f"| {row['delta_recycled_vs_exact'] * 100:+.1f}% "
+                    f"| {row['copy_on_exit_acc'] * 100:.1f}% "
+                    f"| {row['delta_coe_vs_exact'] * 100:+.1f}% "
+                    f"| `{row['max_prob_diff_recycled_vs_exact']:.4f}` "
+                    f"| {flag} |"
+                )
 
-        if kv["kv_cache_degradation_warning"]:
+            if kv["kv_cache_degradation_warning"]:
+                lines.extend(
+                    [
+                        "",
+                        "> [!WARNING]",
+                        "> **`KV_CACHE_DEGRADATION_WARNING`**: `RecycledFinalStateCache` degraded multi-hop accuracy by `> 2.0%` relative to `ExactDepthCache`:",
+                    ]
+                )
+                for w in kv["warnings"]:
+                    lines.append(f"> - {w}")
+
+        if not (cdb.get("cdb_coda") and cdb.get("cdb_logit_lens") and cdb.get("adaptive_fullseq")):
             lines.extend(
                 [
                     "",
-                    "> [!WARNING]",
-                    "> **`KV_CACHE_DEGRADATION_WARNING`**: `RecycledFinalStateCache` degraded multi-hop accuracy by `> 2.0%` relative to `ExactDepthCache`:",
+                    "### 4. Adaptive Halting / CDB Check",
+                    "",
+                    "_Skipped (`--skip-kv-cdb`)._",
+                    "",
+                    "### 5. Diagnosis (Go / Investigate)",
+                    "",
                 ]
             )
-            for w in kv["warnings"]:
-                lines.append(f"> - {w}")
-
-        lines.extend(
-            [
-                "",
-                f"### 4. Adaptive Halting / CDB Check (`tau={cdb['tau']}`, `r_max={cdb['r_max']}`)",
-                "",
-                f"| Mode | Easy (`k={cdb['easy_k']}`) ANS Mean Depth | Easy Core Steps/Prompt | Easy Acc | Hard (`k={cdb['hard_k']}`) ANS Mean Depth | Hard Core Steps/Prompt | Hard Acc |",
-                "|---|---:|---:|---:|---:|---:|---:|",
-                f"| `ContinuousDepthBatcher` (`coda` probe) | `{cdb['cdb_coda']['easy']['ans_mean_depth']:.2f}` | `{cdb['cdb_coda']['easy']['total_core_steps_per_prompt']:.1f}` | {cdb['cdb_coda']['easy']['accuracy'] * 100:.1f}% | `{cdb['cdb_coda']['hard']['ans_mean_depth']:.2f}` | `{cdb['cdb_coda']['hard']['total_core_steps_per_prompt']:.1f}` | {cdb['cdb_coda']['hard']['accuracy'] * 100:.1f}% |",
-                f"| `ContinuousDepthBatcher` (`logit_lens` probe) | `{cdb['cdb_logit_lens']['easy']['ans_mean_depth']:.2f}` | `{cdb['cdb_logit_lens']['easy']['total_core_steps_per_prompt']:.1f}` | {cdb['cdb_logit_lens']['easy']['accuracy'] * 100:.1f}% | `{cdb['cdb_logit_lens']['hard']['ans_mean_depth']:.2f}` | `{cdb['cdb_logit_lens']['hard']['total_core_steps_per_prompt']:.1f}` | {cdb['cdb_logit_lens']['hard']['accuracy'] * 100:.1f}% |",
-                f"| `adaptive_halting_step` (full-seq `coda` probe) | `{cdb['adaptive_fullseq']['easy']['mean_depth']:.2f}` | — | {cdb['adaptive_fullseq']['easy']['accuracy'] * 100:.1f}% | `{cdb['adaptive_fullseq']['hard']['mean_depth']:.2f}` | — | {cdb['adaptive_fullseq']['hard']['accuracy'] * 100:.1f}% |",
-                "",
-                "### 5. Diagnosis (Go / Investigate)",
-                "",
-            ]
-        )
+        else:
+            lines.extend(
+                [
+                    "",
+                    f"### 4. Adaptive Halting / CDB Check (`tau={cdb['tau']}`, `r_max={cdb['r_max']}`)",
+                    "",
+                    f"| Mode | Easy (`k={cdb['easy_k']}`) ANS Mean Depth | Easy Core Steps/Prompt | Easy Acc | Hard (`k={cdb['hard_k']}`) ANS Mean Depth | Hard Core Steps/Prompt | Hard Acc |",
+                    "|---|---:|---:|---:|---:|---:|---:|",
+                    f"| `ContinuousDepthBatcher` (`coda` probe) | `{cdb['cdb_coda']['easy']['ans_mean_depth']:.2f}` | `{cdb['cdb_coda']['easy']['total_core_steps_per_prompt']:.1f}` | {cdb['cdb_coda']['easy']['accuracy'] * 100:.1f}% | `{cdb['cdb_coda']['hard']['ans_mean_depth']:.2f}` | `{cdb['cdb_coda']['hard']['total_core_steps_per_prompt']:.1f}` | {cdb['cdb_coda']['hard']['accuracy'] * 100:.1f}% |",
+                    f"| `ContinuousDepthBatcher` (`logit_lens` probe) | `{cdb['cdb_logit_lens']['easy']['ans_mean_depth']:.2f}` | `{cdb['cdb_logit_lens']['easy']['total_core_steps_per_prompt']:.1f}` | {cdb['cdb_logit_lens']['easy']['accuracy'] * 100:.1f}% | `{cdb['cdb_logit_lens']['hard']['ans_mean_depth']:.2f}` | `{cdb['cdb_logit_lens']['hard']['total_core_steps_per_prompt']:.1f}` | {cdb['cdb_logit_lens']['hard']['accuracy'] * 100:.1f}% |",
+                    f"| `adaptive_halting_step` (full-seq `coda` probe) | `{cdb['adaptive_fullseq']['easy']['mean_depth']:.2f}` | — | {cdb['adaptive_fullseq']['easy']['accuracy'] * 100:.1f}% | `{cdb['adaptive_fullseq']['hard']['mean_depth']:.2f}` | — | {cdb['adaptive_fullseq']['hard']['accuracy'] * 100:.1f}% |",
+                    "",
+                    "### 5. Diagnosis (Go / Investigate)",
+                    "",
+                ]
+            )
         for note in _diagnose_task(res):
             lines.append(f"- {note}")
         lines.append("")

@@ -18,6 +18,7 @@ import torch.nn.functional as F
 from looped_tf import (
     CDBRequest,
     ContinuousDepthBatcher,
+    CopyOnExitCache,
     LoopedTransformerConfig,
     PreludeCoreCodaLM,
     RecycledFinalStateCache,
@@ -117,6 +118,109 @@ def _calibrate_mixed_model(
         opt.step()
 
     model.eval()
+
+
+@torch.no_grad()
+def _verify_copy_on_exit_multistep(
+    model: PreludeCoreCodaLM,
+    device: torch.device,
+    dtype: torch.dtype,
+    tau: float,
+    r_max: int,
+    halting_probe: str,
+    *,
+    num_seqs: int = 4,
+    seq_len: int = 6,
+) -> tuple[float, float, bool]:
+    """Compare CopyOnExitCache vs RecycledFinalStateCache over multi-position CDB decoding.
+
+    Unlike position=0-only checks, tokens at position >= 1 read from the committed main cache,
+    so a broken or no-op `commit_exit` causes immediate divergence.
+    """
+    vocab = model.config.vocab_size
+    gen = torch.Generator(device=device).manual_seed(909)
+    tokens = torch.randint(0, vocab, (num_seqs, seq_len), generator=gen, device=device)
+
+    rec_cache = RecycledFinalStateCache(
+        model.config, batch_size=num_seqs, max_seq_len=max(16, seq_len + 2), device=device, dtype=dtype
+    )
+    coe_cache = CopyOnExitCache(
+        model.config,
+        batch_size=num_seqs,
+        max_seq_len=max(16, seq_len + 2),
+        max_scratch_len=1,
+        device=device,
+        dtype=dtype,
+    )
+    rec_batcher = ContinuousDepthBatcher(
+        model=model,
+        max_active_slots=num_seqs,
+        min_stage_batch=1,
+        tau=tau,
+        r_min=1,
+        r_max=r_max,
+        kv_cache_mode="recycled",
+        halting_probe=halting_probe,
+        use_kv_cache=True,
+        max_seq_len=max(16, seq_len + 2),
+    )
+    coe_batcher = ContinuousDepthBatcher(
+        model=model,
+        max_active_slots=num_seqs,
+        min_stage_batch=1,
+        tau=tau,
+        r_min=1,
+        r_max=r_max,
+        kv_cache_mode="copy_on_exit",
+        halting_probe=halting_probe,
+        use_kv_cache=True,
+        max_seq_len=max(16, seq_len + 2),
+    )
+
+    max_diff = 0.0
+    matches = 0
+    total = 0
+    for pos in range(seq_len):
+        s0_list: list[torch.Tensor] = []
+        for b in range(num_seqs):
+            tok_t = tokens[b : b + 1, pos : pos + 1]
+            e = model.run_prelude(tok_t, position_ids=torch.tensor([[pos]], device=device))
+            s0_list.append(model.init_recurrent_state(e, generator=gen).squeeze(0))
+        reqs_rec = [
+            CDBRequest(
+                request_id=b,
+                token_id=int(tokens[b, pos].item()),
+                position=pos,
+                init_state=s0_list[b],
+                cache_slot=b,
+            )
+            for b in range(num_seqs)
+        ]
+        reqs_coe = [
+            CDBRequest(
+                request_id=b,
+                token_id=int(tokens[b, pos].item()),
+                position=pos,
+                init_state=s0_list[b],
+                cache_slot=b,
+            )
+            for b in range(num_seqs)
+        ]
+        res_rec = rec_batcher.run(reqs_rec, kv_cache=rec_cache, sync_cuda=False)
+        res_coe = coe_batcher.run(reqs_coe, kv_cache=coe_cache, sync_cuda=False)
+        if pos >= 1:
+            diff = float((res_coe.logits.float() - res_rec.logits.float()).abs().max().item())
+            max_diff = max(max_diff, diff)
+            matches += int((res_coe.logits.argmax(dim=-1) == res_rec.logits.argmax(dim=-1)).sum().item())
+            total += num_seqs
+
+    # Verify committed core/coda KV slots are populated and unused tail stays zero.
+    p_layers = model.config.prelude_layers
+    committed_abs = float(coe_cache.k_cache[p_layers:, :, :, :seq_len, :].abs().max().item())
+    tail_abs = float(coe_cache.k_cache[p_layers:, :, :, seq_len:, :].abs().max().item())
+    main_kv_ok = (committed_abs > 0.0) and (tail_abs == 0.0)
+    top1_agree = float(matches) / float(max(1, total))
+    return max_diff, top1_agree, main_kv_ok
 
 
 @torch.no_grad()
@@ -308,10 +412,22 @@ def main() -> None:
     coe_res = coe_batcher.run(coe_slice)
     coe_acc = float((coe_res.logits.argmax(dim=-1) == targets[: len(coe_slice)]).float().mean().item())
     rec_slice_acc = float((cdb_preds[: len(coe_slice)] == targets[: len(coe_slice)]).float().mean().item())
-    print(f"CopyOnExitCache sanity check (N={len(coe_slice)}): acc={coe_acc:.4f} (recycled={rec_slice_acc:.4f})")
+    coe_ms_diff, coe_ms_agree, coe_kv_ok = _verify_copy_on_exit_multistep(
+        model, device, dtype, args.tau, args.r_max, args.halting_probe
+    )
+    print(
+        f"CopyOnExitCache sanity check (N={len(coe_slice)}): acc={coe_acc:.4f} (recycled={rec_slice_acc:.4f}) | "
+        f"multi-pos max_diff={coe_ms_diff:.6f}, top1_agree={coe_ms_agree:.4f}, committed_kv_ok={coe_kv_ok}"
+    )
 
     if args.verify:
-        assert cdb_res.padded_core_slots == 0, "CDB must not waste Core slots on padding"
+        expected_core_steps = int(cdb_res.exit_depths.sum().item())
+        assert cdb_res.total_core_token_steps == expected_core_steps, (
+            f"CDB executed {cdb_res.total_core_token_steps} core steps but exit_depths sum is {expected_core_steps}"
+        )
+        assert cdb_res.padded_core_slots == 0, (
+            f"CDB wasted {cdb_res.padded_core_slots} padded Core slots"
+        )
         assert mean_depth < args.r_max, f"Expected mean_depth < {args.r_max}, got {mean_depth:.2f}"
         assert mean_easy < mean_hard, (
             f"Expected easy tokens to exit earlier than hard tokens: easy={mean_easy:.2f}, hard={mean_hard:.2f}"
@@ -323,6 +439,17 @@ def main() -> None:
         )
         assert abs(coe_acc - rec_slice_acc) <= 1e-6, (
             f"CopyOnExitCache mismatch: coe={coe_acc:.4f} vs recycled={rec_slice_acc:.4f}"
+        )
+        coe_tol = 5.0e-2 if dtype == torch.bfloat16 else 1.0e-3
+        assert coe_kv_ok, (
+            "CopyOnExitCache committed main KV cache check failed (empty committed slots or leaked tail)"
+        )
+        assert coe_ms_diff <= coe_tol, (
+            f"CopyOnExitCache multi-position mismatch vs Recycled (commit_exit broken?): "
+            f"max_diff={coe_ms_diff:.6f} > {coe_tol}"
+        )
+        assert coe_ms_agree == 1.0, (
+            f"CopyOnExitCache multi-position top-1 disagreement vs Recycled: {coe_ms_agree:.4f}"
         )
         assert cdb_tps > fixed_tps, (
             f"Expected CDB throughput > fixed-depth: cdb={cdb_tps:.2f} vs fixed={fixed_tps:.2f}"

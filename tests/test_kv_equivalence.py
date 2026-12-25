@@ -306,3 +306,149 @@ def test_cdb_cached_log_p_matches_reference_kl() -> None:
     assert res.exit_depths.tolist() == ref_depths
     ref_logits_t = torch.cat(ref_logits, dim=0)
     assert torch.allclose(res.logits, ref_logits_t, atol=1.0e-5, rtol=1.0e-5)
+
+
+def test_rope_stays_fp32_after_bf16_cast_and_rebuild() -> None:
+    from looped_tf.attention import RotaryEmbedding
+
+    for hd, seq_len in ((64, 2048), (128, 4096)):
+        rope = RotaryEmbedding(hd, max_seq_len=seq_len, theta=500000.0)
+        inv_ref = rope.inv_freq.clone()
+        cos_ref = rope.cos_cached.clone()
+        sin_ref = rope.sin_cached.clone()
+
+        rope = rope.to(dtype=torch.bfloat16)
+        assert rope.inv_freq.dtype == torch.float32
+        assert rope.cos_cached.dtype == torch.float32
+        assert rope.sin_cached.dtype == torch.float32
+        rope._build_cache(seq_len, device=torch.device("cpu"))
+        assert torch.equal(rope.inv_freq, inv_ref)
+        assert float((rope.cos_cached - cos_ref).abs().max().item()) == 0.0
+        assert float((rope.sin_cached - sin_ref).abs().max().item()) == 0.0
+
+
+def test_cdb_mixed_length_ragged_positions_no_hint_crash() -> None:
+    from looped_tf.halting import CDBRequest, ContinuousDepthBatcher
+
+    torch.manual_seed(0)
+    cfg = LoopedTransformerConfig(
+        vocab_size=64,
+        d_model=32,
+        n_heads=4,
+        n_kv_heads=2,
+        mlp_hidden_dim=64,
+        prelude_layers=1,
+        core_layers=1,
+        coda_layers=1,
+        max_seq_len=32,
+        r_min=1,
+        r_max=6,
+        default_r=4,
+    )
+    model = PreludeCoreCodaLM(cfg).eval()
+    for tau in (1e-1, 1e-2, 1e-3, 1e-4):
+        cache = RecycledFinalStateCache(cfg, batch_size=4, max_seq_len=32)
+        batcher = ContinuousDepthBatcher(
+            model, max_active_slots=4, min_stage_batch=1, tau=tau, r_min=1, r_max=6, halting_probe="coda"
+        )
+        reqs = [
+            CDBRequest(request_id=i, token_id=5 + i, position=i, cache_slot=i)
+            for i in range(4)
+        ]
+        res = batcher.run(reqs, kv_cache=cache, generator=torch.Generator().manual_seed(0), sync_cuda=False)
+        assert res.exit_depths.shape == (4,)
+        assert res.total_core_token_steps == int(res.exit_depths.sum().item())
+        assert res.padded_core_slots == 0
+
+
+def test_copy_on_exit_ragged_q_len_gt_1_no_double_attend() -> None:
+    torch.manual_seed(11)
+    cfg = _make_config(mode="copy_on_exit")
+    model = PreludeCoreCodaLM(cfg).eval()
+    seq_len = 6
+    input_ids = torch.randint(0, cfg.vocab_size, (2, seq_len))
+    e = model.run_prelude(input_ids)
+    s0 = model.init_recurrent_state(e, generator=torch.Generator().manual_seed(123))
+
+    with torch.no_grad():
+        ref = model(input_ids, num_steps=1, init_state=s0).logits
+
+    cache = CopyOnExitCache(cfg, batch_size=2, max_seq_len=16, max_scratch_len=seq_len)
+    with torch.no_grad():
+        # Slot 0 prefills [0,1] then runs ragged chunk [2,3,4]; slot 1 prefills [0,1,2] then [3,4,5].
+        pos0_pre = torch.tensor([0, 1], dtype=torch.long)
+        pos1_pre = torch.tensor([0, 1, 2], dtype=torch.long)
+        s0_t = torch.tensor([0], dtype=torch.long)
+        s1_t = torch.tensor([1], dtype=torch.long)
+        model(input_ids[0:1, :2], num_steps=1, position_ids=pos0_pre, kv_cache=cache, cache_slot_indices=s0_t, init_state=s0[0:1, :2])
+        cache.commit_exit(slot_indices=s0_t, position_ids=pos0_pre)
+        model(input_ids[1:2, :3], num_steps=1, position_ids=pos1_pre, kv_cache=cache, cache_slot_indices=s1_t, init_state=s0[1:2, :3])
+        cache.commit_exit(slot_indices=s1_t, position_ids=pos1_pre)
+
+        # Write stale non-zero garbage into uncommitted main-cache positions (2, 3, 4) for slot 0
+        # and (3, 4, 5) for slot 1 to guarantee ragged q_len>1 NEVER double-attends main cache.
+        cache.k_cache[cfg.prelude_layers :, 0, :, 2:5, :] = 100.0
+        cache.v_cache[cfg.prelude_layers :, 0, :, 2:5, :] = -100.0
+        cache.k_cache[cfg.prelude_layers :, 1, :, 3:6, :] = 100.0
+        cache.v_cache[cfg.prelude_layers :, 1, :, 3:6, :] = -100.0
+
+        rag_pos = torch.tensor([[2, 3, 4], [3, 4, 5]], dtype=torch.long)
+        rag_ids = torch.stack([input_ids[0, 2:5], input_ids[1, 3:6]], dim=0)
+        rag_s0 = torch.stack([s0[0, 2:5], s0[1, 3:6]], dim=0)
+        rag_out = model(
+            rag_ids,
+            num_steps=1,
+            position_ids=rag_pos,
+            kv_cache=cache,
+            cache_slot_indices=torch.tensor([0, 1], dtype=torch.long),
+            init_state=rag_s0,
+        ).logits
+
+    assert torch.allclose(rag_out[0], ref[0, 2:5], atol=1.0e-4, rtol=1.0e-4)
+    assert torch.allclose(rag_out[1], ref[1, 3:6], atol=1.0e-4, rtol=1.0e-4)
+
+
+def test_copy_on_exit_commit_exit_guards_partial_slots() -> None:
+    cfg = _make_config(mode="copy_on_exit")
+    cache = CopyOnExitCache(cfg, batch_size=3, max_seq_len=16, max_scratch_len=4)
+    k = torch.ones((1, cfg.n_kv_heads, 1, cfg.head_dim))
+    v = torch.ones((1, cfg.n_kv_heads, 1, cfg.head_dim))
+    slot0 = torch.tensor([0], dtype=torch.long)
+    pos0 = torch.tensor([0], dtype=torch.long)
+
+    # Update only slot 0 in scratch across all core+coda layers.
+    for l_idx in range(cfg.prelude_layers, cfg.total_physical_layers):
+        cache.update(l_idx, k, v, position_ids=pos0, slot_indices=slot0)
+
+    # Calling commit_exit without slot_indices must raise instead of committing slots 1 & 2.
+    with pytest.raises(ValueError, match="slot_indices"):
+        cache.commit_exit(position_ids=pos0)
+
+    # Explicit slot_indices commits only slot 0 and leaves slots 1 & 2 untouched.
+    cache.commit_exit(slot_indices=slot0, position_ids=pos0)
+    assert float(cache.k_cache[cfg.prelude_layers :, 0, :, 0, :].abs().min().item()) == 1.0
+    assert float(cache.k_cache[cfg.prelude_layers :, 1:, :, 0, :].abs().max().item()) == 0.0
+
+    # Also verify adaptive_halting_step only commits the active batch slots (bsz < max_batch_size).
+    from looped_tf.halting import adaptive_halting_step
+
+    model = PreludeCoreCodaLM(cfg).eval()
+    cache.reset()
+    inp = torch.randint(0, cfg.vocab_size, (1, 2))
+    pos = torch.tensor([0, 1], dtype=torch.long)
+    adaptive_halting_step(model, inp, tau=0.0, r_min=1, r_max=2, position_ids=pos, kv_cache=cache)
+    assert float(cache.k_cache[cfg.prelude_layers :, 0, :, :2, :].abs().max().item()) > 0.0
+    assert float(cache.k_cache[cfg.prelude_layers :, 1:, :, :2, :].abs().max().item()) == 0.0
+
+    # Full update -> partial commit_exit -> 2D commit_exit(slot_indices=None) must raise ValueError.
+    cache2 = CopyOnExitCache(cfg, batch_size=2, max_seq_len=16, max_scratch_len=4)
+    k2 = torch.ones((2, cfg.n_kv_heads, 1, cfg.head_dim))
+    v2 = torch.ones((2, cfg.n_kv_heads, 1, cfg.head_dim))
+    pos_full = torch.tensor([0], dtype=torch.long)
+    for l_idx in range(cfg.prelude_layers, cfg.total_physical_layers):
+        cache2.update(l_idx, k2, v2, position_ids=pos_full, slot_indices=None)
+    cache2.commit_exit(slot_indices=torch.tensor([0], dtype=torch.long), position_ids=torch.tensor([[0]]))
+    with pytest.raises(ValueError, match="slot_indices"):
+        cache2.commit_exit(slot_indices=None, position_ids=torch.tensor([[1], [0]]))
+    assert float(cache2.k_cache[cfg.prelude_layers :, 0, :, 1, :].abs().max().item()) == 0.0
+    assert float(cache2.k_cache[cfg.prelude_layers :, 1, :, 0, :].abs().max().item()) == 0.0

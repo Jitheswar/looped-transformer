@@ -1,6 +1,6 @@
 # AGENTS.md — Engineering Manual for `looped-transformer`
 
-High-signal engineering reference for coding agents working in `looped-transformer` (`looped-tf`), a weight-shared **Prelude–Core–Coda Looped Transformer** in PyTorch 2.4+ targeting 3× NVIDIA A100-80GB HPC training and Continuous Depth Batching (CDB) inference.
+High-signal engineering reference for coding agents working in `looped-transformer` (`looped-tf`), a weight-shared **Prelude–Core–Coda Looped Transformer** in PyTorch 2.5+ targeting 3× NVIDIA A100-80GB HPC training and Continuous Depth Batching (CDB) inference.
 
 ---
 
@@ -8,9 +8,9 @@ High-signal engineering reference for coding agents working in `looped-transform
 
 - **Package**: `looped-tf` v0.1.0 (`pyproject.toml`, `setuptools` `src` layout under `src/looped_tf/`).
 - **License**: Root `LICENSE` — `MIT + NO CLAUDE License (MITNC-1.0)` (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`, source-available; not OSI open source). Preserve the license notice and Section 2 flow-down in redistributions/derivatives.
-- **Runtime**: Python `>=3.10`, PyTorch `>=2.4.0`. Local dev verified on Python `3.12.16`, PyTorch `2.16.0+cu132`, Triton `3.9.0`, RTX 3050 6GB; target HPC node is 3× NVIDIA A100-80GB.
+- **Runtime**: Python `>=3.10`, PyTorch `>=2.5.0` (required for native SDPA `enable_gqa`). Local dev verified on Python `3.12.16`, PyTorch `2.16.0+cu132`, Triton `3.9.0`, RTX 3050 6GB; target HPC node is 3× NVIDIA A100-80GB.
 - **Dependencies** (`pyproject.toml`):
-  - Core: `torch>=2.4.0`, `safetensors>=0.4.0`, `pyyaml>=6.0`, `numpy>=1.26.0`, `tiktoken>=0.7.0`, `tokenizers>=0.20.0,<1.0.0`.
+  - Core: `torch>=2.5.0`, `safetensors>=0.4.0`, `pyyaml>=6.0`, `numpy>=1.26.0`, `tiktoken>=0.7.0`, `tokenizers>=0.20.0,<1.0.0`.
   - Extras: `dev` (`pytest>=8.0`), `eval` (`lm-eval>=0.4.0`).
   - Lazy-imported optional deps (never top-level imports in core modules): `datasets`, `pyarrow` (`data_mix.py`, `sft_data.py`, `decontaminate.py`).
 - **Virtualenv & test runner**: Always invoke `.venv/bin/python`, `.venv/bin/pytest`, and `.venv/bin/torchrun`. `pyproject.toml` sets `testpaths = ["tests"]` and `addopts = "-q"`. Serialize concurrent GPU runs with `flock /tmp/looped_tf_gpu.lock ...`.
@@ -30,13 +30,13 @@ High-signal engineering reference for coding agents working in `looped-transform
 | File | Responsibility & Key Symbols |
 |---|---|
 | `__init__.py` | Public package re-exports (`__all__`, 63 symbols). |
-| `config.py` | `LoopedTransformerConfig`, `TrainConfig` (aliases `micro_batch_size <-> batch_size`, `total_steps <-> max_steps`), `load_yaml_config` (nested or flat YAML), valid enum sets (`VALID_KV_CACHE_MODES`, `VALID_STRATEGIES`, `VALID_DTYPES`, `VALID_OPTIMIZERS`, `VALID_HALTING_PROBES`). |
+| `config.py` | `LoopedTransformerConfig`, `TrainConfig` (aliases `micro_batch_size <-> batch_size`, `total_steps <-> max_steps`; rejects `dtype="float16"` and non-positive/bool `log_interval`), `load_yaml_config` (nested or flat YAML; rejects unknown YAML keys), valid enum sets (`VALID_KV_CACHE_MODES`, `VALID_STRATEGIES`, `VALID_DTYPES`, `VALID_OPTIMIZERS`, `VALID_HALTING_PROBES`). |
 | `norms.py` | `RMSNorm` (fp32 variance/rsqrt, cast to `input_dtype`, multiply by `self.weight`), `SandwichNorm` (`x + norm_post(sublayer(norm_pre(x)))`). |
 | `attention.py` | `RotaryEmbedding` (`ensure_capacity`, `get_cos_sin`), `apply_rotary_emb`, `repeat_kv`, `GQAAttention` (native SDPA `enable_gqa`, optional `use_qk_norm`, optional `use_gated_attn`). |
 | `blocks.py` | `SwiGLUMLP`, `TransformerBlock` (`sandwich_norm=False` for Prelude/Coda/MTP, `True` for Core). Keep `type(block) is TransformerBlock` intact for FSDP `ModuleWrapPolicy`. |
 | `stateloop.py` | `StateLoopCell` (Song et al. arXiv:2610.35544): opt-in persistent per-token loop memory (`use_stateloop=False` default). |
 | `model.py` | `PreludeCoreCodaLM`, `MTPHead`, `ModelOutput`, `_ChunkedLinearCrossEntropyFn`, `_ce_inplace_fwd_bwd_kernel` (Triton), `chunked_linear_cross_entropy`, `compile_modules`, `set_activation_checkpointing`, `save_pretrained`/`from_pretrained`. |
-| `sampling.py` | `sample_lognormal_poisson`, `sample_depth_distributed` (rank-0 samples `(r, aux_step_idx)` and `dist.broadcast`s). |
+| `sampling.py` | `sample_lognormal_poisson`, `sample_depth_distributed`, `sample_depths_distributed(count=grad_accum)` (rank-0 samples `(r, aux_step_idx)` on CPU generator and runs 1 `dist.broadcast` + 1 host sync per optimizer step). |
 | `train_step.py` | `tbptt_forward_and_loss`, `TrainStepOutput` — enforces TBPTT (`k_bptt >= 1`), routes through DDP/FSDP wrapper, computes `loss_main + aux_w * loss_aux + mtp_w * loss_mtp`. |
 | `optim.py` | `HybridMuonAdamW`, `build_optimizer`, `make_adamw_optimizer`, `_newton_schulz_5`, `_all_gather_1d_shards`. |
 | `kv_cache.py` | `BaseLoopedKVCache`, `RecycledFinalStateCache` (default), `CopyOnExitCache`, `ExactDepthCache`, `create_kv_cache`. |
@@ -69,7 +69,7 @@ High-signal engineering reference for coding agents working in `looped-transform
 | `serve.py` | Interactive CLI (`/reset`, `/stats`, `/quit`) and OpenAI-compatible HTTP/SSE server (`GET /health`, `POST /v1/chat/completions`) over `CDBStreamingEngine`. |
 | `bench_cdb.py` | Benchmarks CDB vs fixed-depth `r_max` on synthetic 50/50 easy/hard workload + `CopyOnExitCache` parity (`--verify` asserts accuracy, throughput, zero padding). |
 | `calc_hpc_batch.py` | Analytical 3× A100-80GB FSDP1 VRAM & wall-time estimator using `meta`-device exact param counts. |
-| `launch_hpc.sh` | Production 3-GPU `torchrun` launcher (`pilot \| prod \| sft <ckpt>`) with env exports, pre-flight checks, `--dry-run`, `--resume auto`, `TERM`/`USR1`/`INT` forwarding preserving exit code. |
+| `launch_hpc.sh` | Production 3-GPU `torchrun` launcher (`pilot \| prod \| sft <ckpt>`) with env exports, pre-flight checks, `--dry-run`, `--resume auto`, worker-direct `SIGUSR1` preemption (`PREEMPT_GRACE_SECONDS=300`) with `LOOPED_TF_PREEMPT_DONE_FILE` sentinel preserving exit `0`. |
 | `launch_pilot.sh` | Legacy single/N-GPU launcher (`NUM_GPUS=1`, manual `latest.txt` detection; used by `verify_multigpu_fsdp.sh`). |
 | `verify_multigpu_fsdp.sh` | 2-GPU FSDP1 + DCP verification (`[SKIP]` exit 0 if `<2` GPUs): runs FSDP pytest + 50-step `pilot_150m` smoke & resume drill. |
 
@@ -144,9 +144,9 @@ No custom pytest markers are declared; GPU/CUDA/FSDP tests skip at runtime via `
 
 ### TBPTT, Gradient Accumulation, Losses & Activation Checkpointing (`train_step.py`, `model.py`, `scripts/train.py`)
 - **TBPTT invariant**: `tbptt_forward_and_loss` requires `k_bptt >= 1` and `num_steps >= 1`. First `warmup = max(0, r - tbptt_k)` Core steps run under `torch.no_grad()`; `s` and `loop_state` are detached; last `min(r, tbptt_k)` steps run with autograd. Peak VRAM stays flat across `r = 8, 32, 64`.
-- **Distributed depth sync**: `sample_depth_distributed` (`sampling.py`) samples `(r, aux_step_idx)` on rank 0 via `sample_lognormal_poisson` and `dist.broadcast`s `[r, aux_idx]` before every micro-batch to prevent NCCL hangs from divergent loop counts.
-- **Loss**: `loss = loss_main + aux_depth_loss_weight * loss_aux + mtp_loss_weight * loss_mtp` (no halting/KL loss in training; KL is eval/inference-only). `aux_step_idx` is sampled within the active TBPTT window `[max(0, r - k_bptt), r - 1)`.
-- **Gradient accumulation**: `scripts/train.py` wraps micro-steps `0 .. grad_accum - 2` in `model.no_sync()` (DDP/FSDP), divides backward loss by `grad_accum`, accumulates detached GPU loss scalars, and defers `.item()` to logging/preemption steps (1 host sync per non-logging step: `grad_norm` for `NonFiniteTracker`).
+- **Distributed depth sync**: `sample_depths_distributed(count=grad_accum)` (`sampling.py`) samples `(r, aux_step_idx)` for all micro-batches on rank 0 (CPU generator) and runs **1** `dist.broadcast` + **1** host sync (`payload.tolist()`) per optimizer step (down from `2 * grad_accum` syncs / `grad_accum` broadcasts, e.g. 48 syncs at `prod_1b.yaml` `grad_accum=24`) to prevent NCCL hangs from divergent loop counts.
+- **Loss**: `loss = loss_main + aux_depth_loss_weight * loss_aux + mtp_loss_weight * loss_mtp` (no halting/KL loss in training; KL is eval/inference-only). `aux_step_idx` is sampled within the active TBPTT window `[max(0, r - k_bptt), r - 1)`. `estimate_tbptt_step_flops(..., has_aux=True)` charges `3 * (coda + lm_head)` instead of `3 * estimate_flops(..., num_steps=1)`.
+- **Gradient accumulation**: `scripts/train.py` wraps micro-steps `0 .. grad_accum - 2` in `model.no_sync()` (DDP/FSDP), divides backward loss by `grad_accum`, accumulates detached GPU loss scalars, keeps FSDP `MixedPrecision(buffer_dtype=torch.float32)` (so RoPE buffers stay fp32 during forwards), and defers `.item()` to logging/preemption steps (**3** CUDA host syncs per non-logging distributed step: 1 sampler `.tolist()` + 1 `grad_norm.item()` + 1 `preemption.check_preempted()` `.item()`). Non-fatal skipped steps still advance `final_step` (matching `token_offset`) and execute boundary eval/checkpoint/preemption checks.
 - **Activation checkpointing**: `set_activation_checkpointing(True)` wraps Core blocks with non-reentrant `torch.utils.checkpoint.checkpoint(..., use_reentrant=False)`. Automatically disabled when `kv_cache is not None`, `not self.training`, or `not torch.is_grad_enabled()`.
 
 ### KV-Cache Modes, CDB & Serving (`kv_cache.py`, `halting.py`, `serving.py`, `scripts/serve.py`)
@@ -191,8 +191,8 @@ No custom pytest markers are declared; GPU/CUDA/FSDP tests skip at runtime via `
 ### Checkpointing & Fault Tolerance (`checkpoint.py`, `telemetry.py`)
 - Resumable checkpoints live in `<output_dir>/checkpoints/step_XXXXXXXX`: staged in `.tmp_step_XXXXXXXX`, swapped with `.old_step_XXXXXXXX` backup + rollback on `os.replace` failure, fsynced files/dirs, atomic `.latest.txt.tmp -> latest.txt` (with corrupt/path-traversal guards). Distributed uses `dcp.save` (`dcp/.metadata`); single-device uses `model_optim.pt`; per-rank `rank_<r>_state.pt` stores RNG + dataloader state.
 - `check_checkpoint_finite()` (`check_finite=True` default) scans local shards (no all-gather) + `all_reduce(MAX)` and raises `NonFiniteCheckpointError` rather than persisting NaN/Inf weights.
-- `PreemptionSignalHandler` traps `SIGTERM` / `SIGUSR1` and synchronizes across ranks via `all_reduce(MAX)`. `--resume auto` resumes latest valid checkpoint or starts fresh.
-- Normal completion exports `model.safetensors` + `config.json` (plus `tokenizer_spec.json` in `sft.py`); preemption and NaN abort skip slow `FULL_STATE_DICT` offload and never overwrite `model.safetensors`.
+- `PreemptionSignalHandler` traps `SIGTERM` / `SIGUSR1` and synchronizes across ranks via `all_reduce(MAX)`. Through `scripts/launch_hpc.sh`, `SIGTERM`/`SIGUSR1` creates `LOOPED_TF_PREEMPT_FILE` and signals `torchrun` worker PIDs directly with `SIGUSR1` (avoiding `torchrun`'s `USR1` rc=138 kill and hardcoded 30s `SIGKILL` timer; escalation grace period defaults to `PREEMPT_GRACE_SECONDS=300`). Workers finish the current step, save the preemption checkpoint, write `LOOPED_TF_PREEMPT_DONE_FILE` after `dist.barrier()`, and exit `0`; `launch_hpc.sh` preserves exit `0` if `LOOPED_TF_PREEMPT_DONE_FILE` exists (sending `USR1`/`TERM` directly to `torchrun`, bypassing `launch_hpc.sh`, still hits native `torchrun` behavior). `--resume auto` resumes latest valid checkpoint or starts fresh.
+- Normal completion exports `model.safetensors` + `config.json` (plus `tokenizer_spec.json` in `sft.py`); preemption and NaN abort skip slow `FULL_STATE_DICT` offload and never overwrite `model.safetensors`. After 5 consecutive non-finite steps, `scripts/train.py` flushes a `NONFINITE_ABORT` alert, prints `[FATAL]` to stderr, destroys the process group, and raises `RuntimeError` (**exits non-zero, rc=1**).
 - `TelemetryLogger` writes strict RFC 8259 JSON (`allow_nan=False` + `sanitize_json_value`) to `<output_dir>/metrics.jsonl`, fsyncs `log_alert()`, and swallows `OSError` to avoid crashing training.
 
 ---
@@ -290,7 +290,7 @@ NUM_GPUS=1 bash scripts/launch_pilot.sh --config configs/tiny_debug.yaml --outpu
 3. **Gated code dataset in `configs/data_pilot_mix.yaml`**: `bigcode/starcoderdata` is gated on Hugging Face and requires `HF_TOKEN`. For ungated local ablations, substitute `bigcode/the-stack-smol-xl` (`data/python`, `data/c`, `data/rust`).
 4. **Stale param-count comments & older docs**: `configs/pilot_150m.yaml` line 1 comments `~153M`, but actual unique parameter count is **`161,939,584`** (`161.9M`). `configs/prod_1b.yaml` is **`1,103,110,656`** (`1,103.1M`) after aligning `vocab_size` to `50304` (`docs/ABLATION_RESULTS.md` and `docs/REASONING_DEPTH_REPORT.md` cite pre-alignment `1,018.8M` at 32k).
 5. **`scripts/calc_hpc_batch.py` unit label**: Computes memory in binary **GiB** (`1024**3`) but prints the label `GB`.
-6. **`scripts/launch_pilot.sh` signal exit code**: `forward_signal` unconditionally runs `exit 143` on `TERM`/`INT` (and lacks `USR1` trap, `--dry-run`, `--resume auto`, and `TOKENIZERS_PARALLELISM=false`). Prefer `scripts/launch_hpc.sh` for HPC jobs (preserves child exit `0` on graceful preemption).
+6. **`scripts/launch_pilot.sh` signal exit code**: `forward_signal` unconditionally runs `exit 143` on `TERM`/`INT` (and lacks `USR1` trap, `--dry-run`, `--resume auto`, and `TOKENIZERS_PARALLELISM=false`). Prefer `scripts/launch_hpc.sh` for HPC jobs (signals worker PIDs directly with `SIGUSR1`, `PREEMPT_GRACE_SECONDS=300`, preserves exit `0` iff `LOOPED_TF_PREEMPT_DONE_FILE` is written).
 7. **`SFTConfig` lacks `grad_accum` & linear resume skip**: `scripts/sft.py` always runs 1 micro-batch per optimizer step (no `grad_accum`). `SFTBatchLoader.load_state_dict` fast-forwards on resume by iterating `batches_emitted * batch_size` packed examples (CPU time scales linearly with step count).
 8. **`scripts/eval_scaling.py` uses synthetic data**: Evaluates on `_make_val_batch` repeating-prefix random token batches, not real validation shards.
 9. **`NonFiniteTracker.check_step(..., is_dist=False)`**: Both `train.py` and `sft.py` pass only the already-reduced `grad_norm` with `is_dist=False`, relying on distributed `clip_grad_norm_` to have synchronized non-finite gradients across ranks. Do not replace `clip_grad_norm_` with a rank-local norm without flipping `is_dist=True`.

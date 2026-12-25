@@ -9,6 +9,7 @@ Keep `lm_eval` out of `looped_tf/__init__.py` so core training installs stay min
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import time
 from pathlib import Path
@@ -95,6 +96,17 @@ def _truncate_at_stop(text: str, stop_strings: list[str]) -> tuple[str, bool]:
     if earliest is not None:
         return text[:earliest], True
     return text, False
+
+
+def _stable_item_seed(base_seed: int, token_ids: list[int], position: int = 0) -> int:
+    """Derive a deterministic 63-bit RNG seed independent of batching, padding, and order."""
+    h = hashlib.blake2b(digest_size=8)
+    h.update(int(base_seed).to_bytes(8, "little", signed=True))
+    h.update(int(position).to_bytes(8, "little", signed=True))
+    h.update(len(token_ids).to_bytes(8, "little", signed=False))
+    if token_ids:
+        h.update(b"".join((int(t) & 0xFFFFFFFF).to_bytes(4, "little", signed=False) for t in token_ids))
+    return int.from_bytes(h.digest(), "little") & ((1 << 63) - 1)
 
 
 def _sample_next_tokens(
@@ -213,6 +225,8 @@ class LoopedTFHarnessLM(LM):
         self._tokenizer = _EvalTokenizer(str(tokenizer), self.model.config.vocab_size)
         self._total_tokens = 0
         self._total_depth_steps = 0.0
+        self._total_executed_steps = 0.0
+        self._total_batch_executed_steps = 0.0
         self._elapsed_s = 0.0
 
     @property
@@ -242,11 +256,16 @@ class LoopedTFHarnessLM(LM):
     def reset_eval_stats(self) -> None:
         self._total_tokens = 0
         self._total_depth_steps = 0.0
+        self._total_executed_steps = 0.0
+        self._total_batch_executed_steps = 0.0
         self._elapsed_s = 0.0
 
     def get_eval_stats(self) -> dict[str, Any]:
         mean_depth = (
             self._total_depth_steps / float(self._total_tokens) if self._total_tokens > 0 else 0.0
+        )
+        mean_executed = (
+            self._total_executed_steps / float(self._total_tokens) if self._total_tokens > 0 else 0.0
         )
         tok_per_s = (
             float(self._total_tokens) / self._elapsed_s if self._elapsed_s > 0.0 else 0.0
@@ -259,18 +278,66 @@ class LoopedTFHarnessLM(LM):
             "r_max": self.r_max if self.halting_mode == "cdb" else None,
             "kv_cache_mode": self.kv_cache_mode,
             "mean_depth": float(mean_depth),
+            "mean_exit_depth": float(mean_depth),
+            "mean_executed_steps": float(mean_executed),
+            "total_executed_steps": float(self._total_executed_steps),
+            "total_batch_executed_steps": float(self._total_batch_executed_steps),
             "total_tokens": int(self._total_tokens),
             "elapsed_s": float(self._elapsed_s),
             "tok_per_s": float(tok_per_s),
         }
 
-    def _record_stats(self, tokens: int, depth_steps: float, elapsed_s: float) -> None:
+    def _record_stats(
+        self,
+        tokens: int,
+        depth_steps: float,
+        elapsed_s: float,
+        *,
+        executed_steps: float | None = None,
+        batch_executed_steps: float | None = None,
+    ) -> None:
         self._total_tokens += int(tokens)
         self._total_depth_steps += float(depth_steps)
+        exec_val = float(depth_steps) if executed_steps is None else float(executed_steps)
+        self._total_executed_steps += exec_val
+        self._total_batch_executed_steps += (
+            exec_val if batch_executed_steps is None else float(batch_executed_steps)
+        )
         self._elapsed_s += max(0.0, float(elapsed_s))
 
-    def _make_generator(self, offset: int = 0) -> torch.Generator:
-        return torch.Generator(device=self._device).manual_seed(self._seed + offset)
+    def _make_item_generator(self, token_ids: list[int], position: int = 0) -> torch.Generator:
+        seed = _stable_item_seed(self._seed, token_ids, position=position)
+        return torch.Generator(device=self._device).manual_seed(seed)
+
+    def _init_states_batch(
+        self,
+        e: Tensor,
+        token_seqs: list[list[int]],
+        *,
+        positions: list[int] | None = None,
+    ) -> Tensor:
+        """Build batch-independent `s_0` with per-item RNG seeded from token content."""
+        _, _, d_model = e.shape
+        rms = (
+            e.detach()
+            .float()
+            .pow(2)
+            .mean(dim=-1, keepdim=True)
+            .sqrt()
+            .clamp(min=1.0e-6)
+            .to(dtype=e.dtype)
+        )
+        noise = torch.zeros_like(e)
+        for row, seq in enumerate(token_seqs):
+            t_len = min(len(seq), e.shape[1])
+            if t_len == 0:
+                continue
+            pos = 0 if positions is None else positions[row]
+            gen = self._make_item_generator(seq, position=pos)
+            noise[row, :t_len, :] = torch.randn(
+                (t_len, d_model), generator=gen, device=e.device, dtype=e.dtype
+            )
+        return noise * (rms * self.model.config.init_state_scale)
 
     def _encode_pair(self, context: str, continuation: str) -> tuple[list[int], list[int]]:
         """Encode `(context, continuation)` with standard BPE trailing-whitespace handling."""
@@ -297,14 +364,18 @@ class LoopedTFHarnessLM(LM):
         self,
         input_ids: Tensor,
         lengths: list[int],
-        generator: torch.Generator,
-    ) -> tuple[Tensor, int, float]:
-        """Run per-token zero-param KL adaptive halting over a padded batch `[B, T]`."""
+        token_seqs: list[list[int]],
+    ) -> tuple[Tensor, int, float, float, float]:
+        """Run per-token zero-param KL adaptive halting over a padded batch `[B, T]`.
+
+        Returns `(logits, n_valid_tokens, total_exit_depth, total_valid_executed_steps, total_batch_executed_steps)`.
+        """
         bsz, seq_len = input_ids.shape
         device = input_ids.device
 
         e = self.model.run_prelude(input_ids)
-        s = self.model.init_recurrent_state(e, generator=generator)
+        s = self._init_states_batch(e, token_seqs)
+        loop_state = self.model.init_loop_state(e)
 
         len_t = torch.tensor(lengths, device=device, dtype=torch.long)
         pos_grid = torch.arange(seq_len, device=device, dtype=torch.long).unsqueeze(0)
@@ -313,10 +384,14 @@ class LoopedTFHarnessLM(LM):
         exit_depths = torch.full((bsz, seq_len), self.r_max, device=device, dtype=torch.long)
         final_states = s.clone()
         prev_logits: Tensor | None = None
+        steps_executed = 0
 
         for step_idx in range(self.r_max):
             depth = step_idx + 1
-            s = self.model.core_step(s, e, step_idx=step_idx)
+            steps_executed = depth
+            s, loop_state = self.model.core_step_stateful(
+                s, e, loop_state=loop_state, step_idx=step_idx
+            )
             curr_logits = (
                 self.model.run_logit_lens(s)
                 if self.halting_probe == "logit_lens"
@@ -343,7 +418,9 @@ class LoopedTFHarnessLM(LM):
         logits = self.model.run_coda(final_states)
         n_valid = int(valid_mask.sum().item())
         total_depth = float(exit_depths[valid_mask].sum().item())
-        return logits, n_valid, total_depth
+        total_exec_valid = float(n_valid * steps_executed)
+        total_exec_batch = float(bsz * seq_len * steps_executed)
+        return logits, n_valid, total_depth, total_exec_valid, total_exec_batch
 
     @torch.inference_mode()
     def _score_token_pairs(
@@ -389,27 +466,43 @@ class LoopedTFHarnessLM(LM):
             for row, (_, inp, _) in enumerate(chunk):
                 input_ids[row, : len(inp)] = torch.tensor(inp, dtype=torch.long, device=self._device)
 
-            gen = self._make_generator(offset=start)
+            chunk_seqs = [item[1] for item in chunk]
             if self._device.type == "cuda":
                 torch.cuda.synchronize(self._device)
             t0 = time.perf_counter()
 
             if self.halting_mode == "fixed":
-                out = self.model(input_ids, num_steps=self.num_steps, generator=gen)
+                e = self.model.run_prelude(input_ids)
+                s0 = self._init_states_batch(e, chunk_seqs)
+                out = self.model(input_ids, num_steps=self.num_steps, init_state=s0)
                 logits = out.logits
                 batch_tokens = sum(lengths)
                 batch_depth_steps = float(batch_tokens * self.num_steps)
+                batch_exec_valid = batch_depth_steps
+                batch_exec_all = float(bsz * max_len * self.num_steps)
             else:
-                logits, batch_tokens, batch_depth_steps = self._forward_cdb_sequence(
+                (
+                    logits,
+                    batch_tokens,
+                    batch_depth_steps,
+                    batch_exec_valid,
+                    batch_exec_all,
+                ) = self._forward_cdb_sequence(
                     input_ids=input_ids,
                     lengths=lengths,
-                    generator=gen,
+                    token_seqs=chunk_seqs,
                 )
 
             if self._device.type == "cuda":
                 torch.cuda.synchronize(self._device)
             elapsed = time.perf_counter() - t0
-            self._record_stats(batch_tokens, batch_depth_steps, elapsed)
+            self._record_stats(
+                batch_tokens,
+                batch_depth_steps,
+                elapsed,
+                executed_steps=batch_exec_valid,
+                batch_executed_steps=batch_exec_all,
+            )
 
             for row, (orig_idx, inp, targets) in enumerate(chunk):
                 seq_len = len(inp)
@@ -487,9 +580,11 @@ class LoopedTFHarnessLM(LM):
         prompt_prefix: list[int],
         slot: int,
         kv_cache: Any,
-        generator: torch.Generator,
-    ) -> tuple[int, float]:
-        """Prefill `prompt[:-1]` into `kv_cache` slot using adaptive per-token halting."""
+    ) -> tuple[int, float, float]:
+        """Prefill `prompt[:-1]` into `kv_cache` slot using adaptive per-token halting.
+
+        Returns `(prefix_len, total_exit_depth, total_executed_steps)`.
+        """
         prefix_len = len(prompt_prefix)
         device = self._device
         inp_t = torch.tensor([prompt_prefix], dtype=torch.long, device=device)
@@ -502,18 +597,22 @@ class LoopedTFHarnessLM(LM):
             kv_cache=kv_cache,
             cache_slot_indices=slot_t,
         )
-        s = self.model.init_recurrent_state(e, generator=generator)
+        s = self._init_states_batch(e, [prompt_prefix])
+        loop_state = self.model.init_loop_state(e)
 
         active = torch.ones((1, prefix_len), dtype=torch.bool, device=device)
         exit_depths = torch.full((1, prefix_len), self.r_max, dtype=torch.long, device=device)
         final_states = s.clone()
         prev_logits: Tensor | None = None
+        steps_executed = 0
 
         for step_idx in range(self.r_max):
             depth = step_idx + 1
-            s = self.model.core_step(
+            steps_executed = depth
+            s, loop_state = self.model.core_step_stateful(
                 s,
                 e,
+                loop_state=loop_state,
                 step_idx=step_idx,
                 position_ids=pos_1d,
                 kv_cache=kv_cache,
@@ -547,7 +646,7 @@ class LoopedTFHarnessLM(LM):
             cache_slot_indices=slot_t,
         )
         kv_cache.commit_exit(slot_indices=slot_t, position_ids=pos_1d)
-        return prefix_len, float(exit_depths.sum().item())
+        return prefix_len, float(exit_depths.sum().item()), float(prefix_len * steps_executed)
 
     def _generate_chunk_fixed(
         self,
@@ -557,6 +656,7 @@ class LoopedTFHarnessLM(LM):
         sample_cfg: list[tuple[bool, float, float]],
         chunk_offset: int,
     ) -> list[str]:
+        del chunk_offset
         bsz = len(prompts)
         cache = create_kv_cache(
             config=self.model.config,
@@ -566,7 +666,6 @@ class LoopedTFHarnessLM(LM):
             dtype=self._dtype,
             mode=self.kv_cache_mode,
         )
-        gen = self._make_generator(offset=10_000 + chunk_offset)
 
         gen_ids: list[list[int]] = [[] for _ in range(bsz)]
         finished: list[bool] = [False] * bsz
@@ -587,21 +686,44 @@ class LoopedTFHarnessLM(LM):
             pos_1d = torch.arange(p_len, dtype=torch.long, device=self._device)
             slot_t = torch.tensor([slot], dtype=torch.long, device=self._device)
 
-            out = self.model(
+            e_pre = self.model.run_prelude(
                 p_t,
-                num_steps=self.num_steps,
                 position_ids=pos_1d,
                 kv_cache=cache,
                 cache_slot_indices=slot_t,
-                generator=gen,
+            )
+            s_pre = self._init_states_batch(e_pre, [prompt])
+            mem_pre = self.model.init_loop_state(e_pre)
+            for step_idx in range(self.num_steps):
+                s_pre, mem_pre = self.model.core_step_stateful(
+                    s_pre,
+                    e_pre,
+                    loop_state=mem_pre,
+                    step_idx=step_idx,
+                    position_ids=pos_1d,
+                    kv_cache=cache,
+                    cache_slot_indices=slot_t,
+                )
+            logits_pre = self.model.run_coda(
+                s_pre,
+                position_ids=pos_1d,
+                kv_cache=cache,
+                cache_slot_indices=slot_t,
             )
             cache.commit_exit(slot_indices=slot_t, position_ids=pos_1d)
             total_toks += p_len
             total_depth_steps += float(p_len * self.num_steps)
 
             do_sample, temp, top_p = sample_cfg[slot]
+            sample_gen = (
+                self._make_item_generator(prompt, position=p_len + 1_000_000)
+                if do_sample and temp > 0.0
+                else None
+            )
             next_tok = int(
-                _sample_next_tokens(out.logits[:, -1, :], do_sample, temp, top_p, generator=gen).item()
+                _sample_next_tokens(
+                    logits_pre[:, -1, :], do_sample, temp, top_p, generator=sample_gen
+                ).item()
             )
             if next_tok == self.eot_token_id:
                 finished[slot] = True
@@ -634,26 +756,68 @@ class LoopedTFHarnessLM(LM):
             )
             slots_t = torch.tensor(active_slots, dtype=torch.long, device=self._device)
 
-            out = self.model(
+            e_step = self.model.run_prelude(
                 tok_t,
-                num_steps=self.num_steps,
                 position_ids=pos_2d,
                 kv_cache=cache,
                 cache_slot_indices=slots_t,
-                generator=gen,
             )
+            # Re-seed using full slot token history so decode is invariant to batch neighbors.
+            rms_step = (
+                e_step.detach()
+                .float()
+                .pow(2)
+                .mean(dim=-1, keepdim=True)
+                .sqrt()
+                .clamp(min=1.0e-6)
+                .to(dtype=e_step.dtype)
+            )
+            noise_step = torch.empty_like(e_step)
+            for row, slot in enumerate(active_slots):
+                hist = prompts[slot] + gen_ids[slot]
+                row_gen = self._make_item_generator(hist, position=cur_pos[slot])
+                noise_step[row] = torch.randn(
+                    (1, e_step.shape[-1]),
+                    generator=row_gen,
+                    device=self._device,
+                    dtype=e_step.dtype,
+                )
+            s_step = noise_step * (rms_step * self.model.config.init_state_scale)
+            mem_step = self.model.init_loop_state(e_step)
+            for step_idx in range(self.num_steps):
+                s_step, mem_step = self.model.core_step_stateful(
+                    s_step,
+                    e_step,
+                    loop_state=mem_step,
+                    step_idx=step_idx,
+                    position_ids=pos_2d,
+                    kv_cache=cache,
+                    cache_slot_indices=slots_t,
+                )
+            step_logits = self.model.run_coda(
+                s_step,
+                position_ids=pos_2d,
+                kv_cache=cache,
+                cache_slot_indices=slots_t,
+            ).squeeze(1)
             cache.commit_exit(slot_indices=slots_t, position_ids=pos_2d)
             n_act = len(active_slots)
             total_toks += n_act
             total_depth_steps += float(n_act * self.num_steps)
 
-            step_logits = out.logits.squeeze(1)
             for row, slot in enumerate(active_slots):
                 cur_pos[slot] += 1
                 do_sample, temp, top_p = sample_cfg[slot]
+                sample_gen = (
+                    self._make_item_generator(
+                        prompts[slot] + gen_ids[slot], position=cur_pos[slot] + 1_000_000
+                    )
+                    if do_sample and temp > 0.0
+                    else None
+                )
                 next_tok = int(
                     _sample_next_tokens(
-                        step_logits[row : row + 1], do_sample, temp, top_p, generator=gen
+                        step_logits[row : row + 1], do_sample, temp, top_p, generator=sample_gen
                     ).item()
                 )
                 if next_tok == self.eot_token_id:
@@ -686,6 +850,7 @@ class LoopedTFHarnessLM(LM):
         sample_cfg: list[tuple[bool, float, float]],
         chunk_offset: int,
     ) -> list[str]:
+        del chunk_offset
         bsz = len(prompts)
         cache = create_kv_cache(
             config=self.model.config,
@@ -707,7 +872,6 @@ class LoopedTFHarnessLM(LM):
             use_kv_cache=True,
             max_seq_len=self.max_length,
         )
-        gen = self._make_generator(offset=20_000 + chunk_offset)
 
         gen_ids: list[list[int]] = [[] for _ in range(bsz)]
         finished: list[bool] = [False] * bsz
@@ -720,42 +884,73 @@ class LoopedTFHarnessLM(LM):
         t0 = time.perf_counter()
         total_toks = 0
         total_depth_steps = 0.0
+        total_exec_steps = 0.0
 
         # Prefill prompt[:-1] so the final prompt token is scheduled through CDB with full context.
         for slot, prompt in enumerate(prompts):
             if len(prompt) > 1:
-                p_toks, p_depth = self._prefill_cdb_prefix(
+                p_toks, p_depth, p_exec = self._prefill_cdb_prefix(
                     prompt_prefix=prompt[:-1],
                     slot=slot,
                     kv_cache=cache,
-                    generator=gen,
                 )
                 total_toks += p_toks
                 total_depth_steps += p_depth
+                total_exec_steps += p_exec
 
+        d_model = self.model.config.d_model
         while True:
             active_slots = [i for i in range(bsz) if not finished[i]]
             if not active_slots:
                 break
 
-            step_reqs = [
-                CDBRequest(
-                    request_id=j,
-                    token_id=cur_tok[slot],
-                    position=cur_pos[slot],
-                    cache_slot=slot,
+            step_reqs: list[CDBRequest] = []
+            for j, slot in enumerate(active_slots):
+                hist = prompts[slot] + gen_ids[slot]
+                # Compute per-item initial noise matched to token embedding RMS, independent of batch.
+                tok_emb = self.model.tok_emb(
+                    torch.tensor([[cur_tok[slot]]], dtype=torch.long, device=self._device)
                 )
-                for j, slot in enumerate(active_slots)
-            ]
-            cdb_res = batcher.run(step_reqs, sync_cuda=False, kv_cache=cache, generator=gen)
+                rms = (
+                    tok_emb.detach()
+                    .float()
+                    .pow(2)
+                    .mean(dim=-1, keepdim=True)
+                    .sqrt()
+                    .clamp(min=1.0e-6)
+                    .to(dtype=self._dtype)
+                )
+                row_gen = self._make_item_generator(hist, position=cur_pos[slot])
+                s0 = (
+                    torch.randn((1, 1, d_model), generator=row_gen, device=self._device, dtype=self._dtype)
+                    * (rms * self.model.config.init_state_scale)
+                ).squeeze(0)
+                step_reqs.append(
+                    CDBRequest(
+                        request_id=j,
+                        token_id=cur_tok[slot],
+                        position=cur_pos[slot],
+                        init_state=s0,
+                        cache_slot=slot,
+                    )
+                )
+            cdb_res = batcher.run(step_reqs, sync_cuda=False, kv_cache=cache)
             total_toks += len(active_slots)
             total_depth_steps += float(cdb_res.exit_depths.sum().item())
+            total_exec_steps += float(cdb_res.total_core_token_steps)
 
             for j, slot in enumerate(active_slots):
                 do_sample, temp, top_p = sample_cfg[slot]
+                sample_gen = (
+                    self._make_item_generator(
+                        prompts[slot] + gen_ids[slot], position=cur_pos[slot] + 1_000_000
+                    )
+                    if do_sample and temp > 0.0
+                    else None
+                )
                 next_tok = int(
                     _sample_next_tokens(
-                        cdb_res.logits[j : j + 1], do_sample, temp, top_p, generator=gen
+                        cdb_res.logits[j : j + 1], do_sample, temp, top_p, generator=sample_gen
                     ).item()
                 )
                 if next_tok == self.eot_token_id:
@@ -778,7 +973,13 @@ class LoopedTFHarnessLM(LM):
         if self._device.type == "cuda":
             torch.cuda.synchronize(self._device)
         elapsed = time.perf_counter() - t0
-        self._record_stats(total_toks, total_depth_steps, elapsed)
+        self._record_stats(
+            total_toks,
+            total_depth_steps,
+            elapsed,
+            executed_steps=total_exec_steps,
+            batch_executed_steps=total_exec_steps,
+        )
         return outputs
 
     @torch.inference_mode()

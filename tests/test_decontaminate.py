@@ -403,3 +403,177 @@ def test_stage4_openr1_math_format_and_unified_local_yaml(tmp_path: Path) -> Non
     assert 0 < meta["total_val_tokens"] < 600  # capped near val_tokens=250 (one doc overshoot max)
     decoded = _decode_all_shard_text(shard_dir, f"hf:{tok_dir / 'tokenizer.json'}")
     assert "<|think|>" in decoded and "<|/think|>" in decoded
+
+
+def test_short_benchmark_items_caught_without_false_positives(tmp_path: Path) -> None:
+    arc_short = tmp_path / "arc_challenge_short.jsonl"
+    rows = [
+        {
+            "question": "Which gas do plants absorb during photosynthesis?",  # 7 words
+            "choices": {
+                "text": [
+                    "a small wooden spoon used for stirring soup",  # 8-word bare choice (must NOT short-match)
+                    "carbon dioxide",
+                ],
+                "label": ["A", "B"],
+            },
+        },
+        {
+            "question": "What force pulls all falling objects toward Earth center?",  # 9 words
+            "choices": {"text": ["gravity", "friction"], "label": ["A", "B"]},
+        },
+        {
+            "question": "What is frozen water?",  # 4 words (< min_short_words=6)
+            "choices": {"text": ["ice", "steam"], "label": ["A", "B"]},
+        },
+    ]
+    arc_short.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    bin_cache = tmp_path / "short_idx.bin"
+    pkl_cache = tmp_path / "short_idx.pkl"
+    idx = build_decontamination_index([str(arc_short)], cache_path=bin_cache)
+    idx.save(pkl_cache)
+
+    for loaded in (idx, DecontaminationIndex.load(bin_cache), DecontaminationIndex.load(pkl_cache)):
+        # Exact short questions (altered case/punctuation + surrounding prose) MUST be caught.
+        assert loaded.is_contaminated("Quiz review: WHICH gas do plants absorb during photosynthesis?!")
+        assert loaded.is_contaminated(
+            "Prefix text. What force pulls all falling objects toward Earth's center? More text."
+        ) is False  # "Earth's" tokenizes as "earth s" (10 words) — exact normalized check below
+        assert loaded.is_contaminated(
+            "Prefix text. What force pulls all falling objects toward Earth center? More text."
+        )
+        # Clean partial overlap (6 of 7 words) must NOT be flagged.
+        assert not loaded.is_contaminated("Notice which gas do plants absorb during summer months.")
+        # Bare answer choice (< 13 words) must NOT be short-matched.
+        assert not loaded.is_contaminated("The chef picked up a small wooden spoon used for stirring soup.")
+        # Very short question (< min_short_words=6) must NOT be short-matched.
+        assert not loaded.is_contaminated("A student asked: what is frozen water? It is ice.")
+
+
+def test_decontamination_cache_invalidation_and_mismatch(tmp_path: Path) -> None:
+    import struct
+    from looped_tf.decontaminate import DecontaminationCacheMismatch, _BIN_MAGIC
+
+    arc_path, hs_path, _gsm_path = _write_synthetic_benchmarks(tmp_path)
+    cache = tmp_path / "decontam_cache.bin"
+
+    idx1 = build_decontamination_index([str(arc_path)], cache_path=cache)
+    assert idx1.config_hash is not None
+
+    # Same benchmark set in a different order reuses cache without warning.
+    idx_same = build_decontamination_index([str(arc_path)], cache_path=cache, on_mismatch="raise")
+    assert idx_same.config_hash == idx1.config_hash
+
+    # Adding another benchmark raises when on_mismatch="raise" and rebuilds by default.
+    with pytest.raises(DecontaminationCacheMismatch):
+        build_decontamination_index([str(hs_path), str(arc_path)], cache_path=cache, on_mismatch="raise")
+
+    with pytest.warns(UserWarning, match="rebuilding"):
+        idx2 = build_decontamination_index([str(hs_path), str(arc_path)], cache_path=cache)
+    assert idx2.is_contaminated(
+        "A baker carefully measures sifted flour, active yeast, warm water, and sea salt into a ceramic mixing bowl"
+    )
+    assert idx2.config_hash != idx1.config_hash
+
+    # Order-independent cache hit after rebuild.
+    idx2_rev = build_decontamination_index([str(arc_path), str(hs_path)], cache_path=cache, on_mismatch="raise")
+    assert idx2_rev.config_hash == idx2.config_hash
+
+    # Different n invalidates cache.
+    with pytest.raises(DecontaminationCacheMismatch):
+        build_decontamination_index([str(arc_path), str(hs_path)], n=10, cache_path=cache, on_mismatch="raise")
+
+    # Modifying benchmark file contents in place invalidates cache.
+    arc_path.write_text(
+        arc_path.read_text(encoding="utf-8")
+        + json.dumps(
+            {
+                "question": "Which metallic element conducts electricity best at standard room temperature across typical laboratory wire alloys?",
+                "choices": {"text": ["silver", "lead"], "label": ["A", "B"]},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(DecontaminationCacheMismatch):
+        build_decontamination_index([str(arc_path), str(hs_path)], cache_path=cache, on_mismatch="raise")
+
+    # Legacy v1 b"LTFDEC13" cache (no config fingerprint) triggers mismatch / rebuild.
+    legacy = tmp_path / "legacy_v1.bin"
+    legacy.write_bytes(_BIN_MAGIC + struct.pack("<II", 13, 0))
+    with pytest.raises(DecontaminationCacheMismatch):
+        build_decontamination_index([str(arc_path)], cache_path=legacy, on_mismatch="raise")
+    with pytest.warns(UserWarning, match="legacy"):
+        rebuilt = build_decontamination_index([str(arc_path)], cache_path=legacy)
+    assert rebuilt.config_hash is not None
+    assert rebuilt.is_contaminated(
+        "Which metallic element conducts electricity best at standard room temperature across typical laboratory wire alloys?"
+    )
+
+    # prepare_data.py must validate/rebuild stale --decontaminate-index when --decontaminate-benchmarks is given.
+    stale_cache = tmp_path / "stale.bin"
+    build_decontamination_index([str(hs_path)], cache_path=stale_cache)  # only hellaswag
+    src = tmp_path / "src_arc.jsonl"
+    src.write_text(
+        json.dumps({"text": "Clean doc talking about topology and manifolds."})
+        + "\n"
+        + json.dumps(
+            {
+                "text": "Which metallic element conducts electricity best at standard room temperature across typical laboratory wire alloys?"
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out_rebuilt"
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(PREPARE_SCRIPT),
+            "--input",
+            str(src),
+            "--output-dir",
+            str(out_dir),
+            "--tokenizer",
+            "byte",
+            "--shard-size",
+            "10000",
+            "--val-ratio",
+            "0.0",
+            "--decontaminate-index",
+            str(stale_cache),
+            "--decontaminate-benchmarks",
+            str(arc_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    meta = load_data_meta(out_dir)
+    assert meta["docs_dropped_decontam"] == 1
+
+
+def test_openr1_math_reversed_and_malformed_tags() -> None:
+    reversed_only = {
+        "problem": "Solve x + 1 = 2.",
+        "generations": ["</think> reversed preamble <think> x = 1"],
+        "correctness_math_verify": [True],
+        "answer": "1",
+    }
+    out = format_openr1_math_row(reversed_only)
+    assert out is not None and "Problem: Solve x + 1 = 2." in out and out.endswith("\n1")
+
+    stray_close_before_pair = {
+        "problem": "Compute 3 * 4.",
+        "generations": ["noise </think> skip <think>Three fours make twelve.</think> 12"],
+        "correctness_math_verify": [True],
+        "answer": "12",
+    }
+    assert format_openr1_math_row(stray_close_before_pair) == (
+        "Problem: Compute 3 * 4.\n\n<|think|>\nThree fours make twelve.\n<|/think|>\n12"
+    )
+
+    assert format_openr1_math_row({"problem": "P?", "generations": ["only </think>"], "answer": "A"}) is not None
+    assert format_openr1_math_row({"problem": "P?", "generations": ["only <think>"], "answer": "A"}) is not None

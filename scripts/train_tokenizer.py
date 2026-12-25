@@ -121,10 +121,12 @@ def _stream_batches(
     batch_size: int,
     seed: int,
     stats: dict[str, int],
+    domain_bytes: dict[str, int] | None = None,
+    domain_docs: dict[str, int] | None = None,
 ) -> Iterator[list[str]]:
+    del seed  # Weighted fair queueing on bytes is deterministic.
     weights = np.asarray([d.weight for d in domains], dtype=np.float64)
     probs = weights / weights.sum()
-    rng = np.random.default_rng(seed)
 
     iterators = [
         iter_documents(
@@ -136,6 +138,8 @@ def _stream_batches(
         for d in domains
     ]
     exhausted = [False] * len(domains)
+    per_domain_bytes = [0] * len(domains)
+    per_domain_docs = [0] * len(domains)
     bytes_yielded = 0
     docs_yielded = 0
     batch: list[str] = []
@@ -144,12 +148,12 @@ def _stream_batches(
         active_indices = [i for i, done in enumerate(exhausted) if not done]
         if not active_indices:
             break
-        if len(active_indices) == 1:
-            d_idx = active_indices[0]
-        else:
-            active_probs = probs[active_indices]
-            active_probs = active_probs / active_probs.sum()
-            d_idx = int(rng.choice(active_indices, p=active_probs))
+        # Weighted fair queueing on UTF-8 bytes (token-proxy deficit) so domains with
+        # different average document lengths still match their configured mix weights.
+        d_idx = min(
+            active_indices,
+            key=lambda i: (per_domain_bytes[i] / probs[i], -probs[i], i),
+        )
 
         try:
             doc = next(iterators[d_idx])
@@ -162,6 +166,8 @@ def _stream_batches(
             continue
 
         batch.append(doc)
+        per_domain_bytes[d_idx] += doc_bytes
+        per_domain_docs[d_idx] += 1
         bytes_yielded += doc_bytes
         docs_yielded += 1
 
@@ -174,6 +180,14 @@ def _stream_batches(
 
     stats["bytes_trained"] = bytes_yielded
     stats["docs_trained"] = docs_yielded
+    if domain_bytes is not None:
+        domain_bytes.clear()
+        for dom, n_b in zip(domains, per_domain_bytes):
+            domain_bytes[dom.name] = domain_bytes.get(dom.name, 0) + n_b
+    if domain_docs is not None:
+        domain_docs.clear()
+        for dom, n_d in zip(domains, per_domain_docs):
+            domain_docs[dom.name] = domain_docs.get(dom.name, 0) + n_d
 
 
 def compute_compression_stats(tok: Tokenizer) -> dict[str, dict[str, float | int]]:
@@ -239,12 +253,16 @@ def train_bpe_tokenizer(
     trainer = trainers.BpeTrainer(**trainer_kwargs)
 
     stream_stats: dict[str, int] = {"bytes_trained": 0, "docs_trained": 0}
+    domain_bytes_trained: dict[str, int] = {}
+    domain_docs_trained: dict[str, int] = {}
     batch_iter = _stream_batches(
         domains=domains,
         max_bytes=max_bytes,
         batch_size=batch_size,
         seed=seed,
         stats=stream_stats,
+        domain_bytes=domain_bytes_trained,
+        domain_docs=domain_docs_trained,
     )
     tok.train_from_iterator(batch_iter, trainer=trainer)
 
@@ -272,6 +290,8 @@ def train_bpe_tokenizer(
         "max_bytes": int(max_bytes),
         "bytes_trained": int(stream_stats["bytes_trained"]),
         "docs_trained": int(stream_stats["docs_trained"]),
+        "domain_bytes_trained": domain_bytes_trained,
+        "domain_docs_trained": domain_docs_trained,
         "seed": int(seed),
         "domains": [{"name": d.name, "path": d.path, "weight": d.weight} for d in domains],
         "compression_stats": compression_stats,

@@ -196,3 +196,191 @@ def test_registry_create_from_arg_string(tmp_path: Path) -> None:
     out = lm.loglikelihood([_make_inst("loglikelihood", ("Test", " case"), idx=0)])
     assert len(out) == 1 and math.isfinite(out[0][0]) and out[0][0] <= 0.0
     assert lm.get_eval_stats()["mean_depth"] == pytest.approx(2.0, abs=1e-6)
+
+
+def test_eval_adapter_cdb_generate_mixed_lengths(tmp_path: Path) -> None:
+    ckpt_dir = tmp_path / "mixed_len_ckpt"
+    torch.manual_seed(0)
+    cfg = LoopedTransformerConfig(
+        vocab_size=320,
+        d_model=64,
+        n_heads=4,
+        n_kv_heads=2,
+        mlp_hidden_dim=128,
+        prelude_layers=1,
+        core_layers=2,
+        coda_layers=1,
+        max_seq_len=128,
+        r_max=8,
+        default_r=4,
+    )
+    PreludeCoreCodaLM(cfg).save_pretrained(ckpt_dir)
+
+    prompts = ["Hi", "Write a number:", "The quick brown fox jumps", "Q: 2+2=?"]
+    for tau in (5e-4, 1e-3, 1e-2):
+        lm = LoopedTFHarnessLM(
+            pretrained=ckpt_dir,
+            dtype="float32",
+            tokenizer="byte",
+            halting_mode="cdb",
+            tau=tau,
+            r_max=8,
+            kv_cache_mode="recycled",
+            batch_size=4,
+            device="cpu",
+            seed=42,
+        )
+        reqs = [
+            _make_inst("generate_until", (p, {"until": [], "max_gen_toks": 6}), idx=i)
+            for i, p in enumerate(prompts)
+        ]
+        out = lm.generate_until(reqs)
+        assert len(out) == len(prompts)
+
+
+@pytest.mark.parametrize("halting_mode", ["fixed", "cdb"])
+def test_eval_adapter_batch_independent_scores_and_gen(
+    tmp_path: Path,
+    halting_mode: str,
+) -> None:
+    ckpt_dir = _ensure_tiny_ckpt(tmp_path)
+    items = [
+        ("The capital of France is", " Paris"),
+        ("Hello", " world!"),
+        ("A much longer context string with several extra words in it", " end"),
+    ]
+    reqs_all = [_make_inst("loglikelihood", pair, idx=i) for i, pair in enumerate(items)]
+
+    lm_b1 = LoopedTFHarnessLM(
+        pretrained=ckpt_dir,
+        dtype="float32",
+        tokenizer="gpt2",
+        halting_mode=halting_mode,
+        num_steps=3,
+        tau=1e-2,
+        r_max=6,
+        batch_size=1,
+        device="cpu",
+        seed=42,
+    )
+    lm_b4 = LoopedTFHarnessLM(
+        pretrained=ckpt_dir,
+        dtype="float32",
+        tokenizer="gpt2",
+        halting_mode=halting_mode,
+        num_steps=3,
+        tau=1e-2,
+        r_max=6,
+        batch_size=4,
+        device="cpu",
+        seed=42,
+    )
+    out_b1 = lm_b1.loglikelihood(reqs_all)
+    out_b4 = lm_b4.loglikelihood(reqs_all)
+    out_rev = lm_b4.loglikelihood(list(reversed(reqs_all)))
+    out_rev.reverse()
+    for (lp1, g1), (lp4, g4), (lpr, gr) in zip(out_b1, out_b4, out_rev):
+        assert lp1 == pytest.approx(lp4, abs=1e-4)
+        assert lp1 == pytest.approx(lpr, abs=1e-4)
+        assert g1 == g4 == gr
+
+    gen_items = ["Hi", "A much longer prompt for generation"]
+    gen_reqs = [_make_inst("generate_until", (p, {"until": [], "max_gen_toks": 4}), idx=i) for i, p in enumerate(gen_items)]
+    assert lm_b1.generate_until(gen_reqs) == lm_b4.generate_until(gen_reqs)
+
+
+def test_eval_adapter_stateloop_persists_across_cdb_steps(tmp_path: Path) -> None:
+    ckpt_dir = tmp_path / "stateloop_ckpt"
+    torch.manual_seed(5)
+    cfg = LoopedTransformerConfig(
+        vocab_size=320,
+        d_model=64,
+        n_heads=4,
+        n_kv_heads=2,
+        mlp_hidden_dim=128,
+        prelude_layers=1,
+        core_layers=2,
+        coda_layers=1,
+        max_seq_len=64,
+        default_r=4,
+        r_max=8,
+        use_stateloop=True,
+    )
+    model = PreludeCoreCodaLM(cfg)
+    # Amplify StateLoop output so resetting memory every step produces an unmistakable diff.
+    with torch.no_grad():
+        assert model.stateloop is not None
+        model.stateloop.out_proj.weight.mul_(20.0)
+    model.save_pretrained(ckpt_dir)
+
+    lm_fixed = LoopedTFHarnessLM(
+        pretrained=ckpt_dir,
+        dtype="float32",
+        tokenizer="byte",
+        halting_mode="fixed",
+        num_steps=4,
+        batch_size=2,
+        device="cpu",
+        seed=42,
+    )
+    lm_cdb = LoopedTFHarnessLM(
+        pretrained=ckpt_dir,
+        dtype="float32",
+        tokenizer="byte",
+        halting_mode="cdb",
+        tau=0.0,
+        r_max=4,
+        batch_size=2,
+        device="cpu",
+        seed=42,
+    )
+    reqs = [
+        _make_inst("loglikelihood", ("Hello", " world"), idx=0),
+        _make_inst("loglikelihood", ("Test", " case"), idx=1),
+    ]
+    out_fixed = lm_fixed.loglikelihood(reqs)
+    out_cdb = lm_cdb.loglikelihood(reqs)
+    for (lp_f, g_f), (lp_c, g_c) in zip(out_fixed, out_cdb):
+        assert lp_c == pytest.approx(lp_f, abs=1e-4)
+        assert g_c == g_f
+
+
+def test_eval_adapter_cdb_reports_exit_and_executed_steps(tmp_path: Path) -> None:
+    ckpt_dir = tmp_path / "cdb_stats_ckpt"
+    torch.manual_seed(11)
+    cfg = LoopedTransformerConfig(
+        vocab_size=320,
+        d_model=64,
+        n_heads=4,
+        n_kv_heads=2,
+        mlp_hidden_dim=128,
+        prelude_layers=1,
+        core_layers=2,
+        coda_layers=1,
+        max_seq_len=64,
+        default_r=4,
+        r_max=6,
+    )
+    PreludeCoreCodaLM(cfg).save_pretrained(ckpt_dir)
+
+    lm = LoopedTFHarnessLM(
+        pretrained=ckpt_dir,
+        dtype="float32",
+        tokenizer="byte",
+        halting_mode="cdb",
+        tau=1e-2,
+        r_max=6,
+        batch_size=4,
+        device="cpu",
+        seed=42,
+    )
+    reqs = [
+        _make_inst("loglikelihood", ("Hi", " there!"), idx=0),
+        _make_inst("loglikelihood", ("A longer prompt sentence", " yes"), idx=1),
+    ]
+    lm.loglikelihood(reqs)
+    stats = lm.get_eval_stats()
+    assert stats["mean_depth"] == pytest.approx(stats["mean_exit_depth"], abs=1e-9)
+    assert stats["mean_executed_steps"] >= stats["mean_exit_depth"]
+    assert stats["total_executed_steps"] >= stats["mean_exit_depth"] * stats["total_tokens"] - 1e-6
+    assert stats["total_batch_executed_steps"] >= stats["total_executed_steps"]

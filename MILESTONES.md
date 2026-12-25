@@ -5,26 +5,32 @@
 ## Frozen Invariants
 
 - **Architecture**: `Prelude -> Core -> Coda` (`src/looped_tf/{model,attention,blocks,halting,kv_cache}.py`).
-- **Tokenizer & Vocab**: `tokenizers/looped_50k/tokenizer.json`, `vocab_size = 50304`; reserved IDs `<|endoftext|>=0`, `<|pad|>=1`, `<|im_start|>=2`, `<|im_end|>=3`, `<|think|>=4`, `<|/think|>=5`.
+- **Tokenizer & Vocab**: `tokenizers/looped_50k/tokenizer.json`, `vocab_size = 50304`; reserved IDs `<|endoftext|>=0`, `<|pad|>=1`, `<|im_start|>=2`, `<|im_end|>=3`, `<|think|>=4`, `<|/think|>=5`. **All `50,304` IDs (`0..50303`) are occupied** (0 spare slots).
 - **Adaptive Compute**: `halting_probe="coda"`, `RecycledFinalStateCache`, `ContinuousDepthBatcher`.
 - **Optimizer / Distributed / Loss**: Hybrid Muon + AdamW (`fused=True`), FSDP1 `FULL_SHARD`, Triton chunked `lm_head` + CE (`ignore_index=-100`).
 - **Target Hardware**: `3× NVIDIA A100-80GB` (240 GB VRAM).
+- **Runtime**: Python `>=3.10`, PyTorch `>=2.5.0` (required for native SDPA `enable_gqa`).
 - **Test Baseline**: `.venv/bin/pytest -q` 100% green (`128+` tests, `0` `torch.compile` graph breaks or recompile warnings).
 
 ## Phase 5 — HPC Pilot Canary (`configs/pilot_150m.yaml`) `[NEXT — JAN 27]`
 
 **Tasks**
-- [ ] Pack `data/pilot_mix_shards/` as uncompressed `.tar`, verify `sha256sum` on cluster, clone repo, install `.venv`, pass `./scripts/launch_hpc.sh pilot --dry-run`.
-- [ ] Pretrain 5,053 steps (2.98B tokens, ~13.9h): `./scripts/launch_hpc.sh pilot`.
+- [ ] Pack `data/pilot_mix_shards/` as uncompressed `.tar` (rebuild first with token-deficit mixing & content-hash train/val split if replacing legacy shards), verify `sha256sum` on cluster, clone repo, install `.venv`, pass `./scripts/launch_hpc.sh pilot --dry-run`.
+- [ ] Pretrain 5,053 steps (2.98B tokens, ~13.9h @ 35% MFU): `./scripts/launch_hpc.sh pilot`.
 - [ ] Pilot SFT on `configs/sft_general.yaml`: `./scripts/launch_hpc.sh sft checkpoints/pilot_150m/model.safetensors`.
 - [ ] Adaptive-depth sanity check: `scripts/serve.py --checkpoint <sft_ckpt> --show-depth` — confirm exit depth `r_t` increases on math/code vs. simple prose.
+- [ ] Unconditional preemption & resume drill on cluster: send `SIGUSR1`/`SIGTERM` mid-run, confirm launcher exits `0` after clean checkpoint save, then restart with `--resume auto` and verify seamless continuation.
 
 **Acceptance Gates**
 - [ ] Steps 1–100: `0` `torch.compile` recompiles, `0` NaN/Inf spikes, peak VRAM `≤ 55 GB/GPU`, steady MFU `≥ 30%`.
-- [ ] Smooth val loss convergence from `~10.8` (`ln 50304`) to target pilot PPL.
-- [ ] Clean preemption + `--resume auto` verified if cluster timeout occurs.
+- [ ] Held-out val convergence (`data/pilot_mix_shards/val_0000.bin`): loss drops smoothly from `~10.83` (`ln 50304`) to **`val_ppl_r32 ≤ 30.0`** (loss `≤ 3.40`) on `pilot_150m` (`2.98B` tokens), with **`val_ppl_r32 < val_ppl_r4`** (positive depth gain) and `val_ppl_r64 ≤ val_ppl_r32 + 0.5` (stable extrapolation).
+- [ ] **Unconditional** preemption + `--resume auto` drill passes on cluster: clean exit `0`, zero skipped/duplicated steps, finite weights, and checkpoint metadata valid.
 
 ## Phase 6 — 1.1B Pretraining & Mid-Training (`configs/prod_1b.yaml`)
+
+**Compute Budget & Config Reconciliation**
+- Current `configs/prod_1b.yaml` points at `data/pilot_mix_shards` (`2.98B` train tokens) with `total_steps: 2527` (`1,179,648` tok/step @ 3 GPUs) → **`~141.4h` (`~5.9 days`)** on `3× A100-80GB` at 35% MFU.
+- Scaling to **`15B–30B` tokens** requires **`12,716–25,431` steps** and **`~712–1,424h` (`~30–59 days`)** on `3× A100-80GB` at 35% MFU. Reconcile the target token budget against actual cluster allocation before launching Stage 1 (update `total_steps`, `warmup_steps`, `data_dir`, and compute/hardware plan accordingly).
 
 **Staged Dataset Strategy (Stages 1–2)**
 1. **Stage 1 — Base Pretraining (85–90% of `prod_1b` token budget):**
@@ -34,16 +40,21 @@
    - Swap to **strictly highest-quality sets** (curated textbooks, clean math/code, synthetic reasoning traces, and high-signal technical data) while decaying the learning rate to sharpen reasoning and benchmark performance without losing general fluency.
 
 **Tasks**
+- [ ] Reconcile `configs/prod_1b.yaml` token target & allocation: either confirm a smaller budget (e.g. `3B–6B` tokens) or update `data_dir`, `total_steps` (`12,716` for 15B / `25,431` for 30B), `warmup_steps`, and multi-job wall-time plan (`~30–59 days` on `3× A100-80GB`, or add nodes/GPUs).
+- [ ] Expand decontamination (`src/looped_tf/decontaminate.py`, `configs/data_pilot_mix.yaml`): extend `SUPPORTED_BENCHMARKS` beyond `arc_challenge`, `hellaswag`, `gsm8k` to include **`MATH`** (and any additional Phase 7 eval sets, e.g., HumanEval/MBPP/MMLU), handle short items (`< 13` words), and invalidate/rebuild cached indexes whenever the benchmark list changes.
 - [ ] Add WSD LR schedule (`lr_schedule: "wsd"`: linear warmup → constant stable LR → configurable decay) in `src/looped_tf/config.py` and `scripts/train.py` (enables pause/eval/budget extension or MoE upcycling).
-- [ ] Optimizer safety (`src/looped_tf/optim.py`): verify `HybridMuonAdamW` uses Moonlight shape-adjusted RMS scaling (`0.2 · √max(A, B)`) with decoupled weight decay.
-- [ ] **MuonClip / QK-Clip safeguard** (`src/looped_tf/optim.py`): add as a drop-in safeguard if attention logit spikes appear at `r_mean=32` — track per-head max attention logit `S_max^h` and rescale `W_q^h, W_k^h` by `√(τ / S_max^h)` when `S_max^h > τ` (`τ = 100`).
-- [ ] Build 15B–30B token shards on HPC (FineWeb-Edu, StarCoderData / The Stack v2, FineMath, Cosmopedia v2).
+- [ ] Optimizer scaling (`src/looped_tf/optim.py`): keep verified **RMS-matching LR scale `0.5 · √max(rows, cols)`** with decoupled weight decay (already implemented and validated in `docs/OPTIMIZATION_LOG.md` Iter 5: `val_ppl_r32` `392.90 → 376.68`; do **not** revert to Moonlight's `0.2 · √max(A, B)` or raise to `1.0` which overshot `+16.47` PPL).
+- [ ] **QK-Norm gain clipping safeguard** (`src/looped_tf/optim.py`, `src/looped_tf/attention.py`): both `pilot_150m.yaml` and `prod_1b.yaml` enable `use_qk_norm: true` (`RMSNorm(head_dim)` before RoPE/SDPA), so rescaling `W_q^h`/`W_k^h` (vanilla MuonClip/QK-Clip) is **cancelled out by QK-Norm** and ineffective. If attention logit spikes appear at `r_mean=32`, clip/rescale the **QK-Norm learnable gain weights** (`q_norm.weight`, `k_norm.weight`) instead. Note the **SDPA visibility constraint**: fused FlashAttention/SDPA does not expose per-head max attention logits `S_max^h`, so monitoring requires either a periodic diagnostic eager/math attention pass or a custom Triton kernel returning `lse`/max logits.
+- [ ] Build Stage-1 & Stage-2 token shards on HPC (FineWeb-Edu, StarCoderData / The Stack v2, FineMath, Cosmopedia v2; Stage 2: `OpenR1-Math-220k`, `OpenThoughts3`, `Python-Edu`).
+  - **Source access caveat**: **The Stack v2** and **Python-Edu** ship **Software Heritage (`blob_id`) file IDs**, NOT raw source text — fetch file contents from Software Heritage S3 (or a pre-materialized text mirror such as `starcoderdata` / `the-stack-smol-xl`) before running `scripts/prepare_data.py`, rather than assuming direct `hf:` text streaming.
 - [ ] Stage 1 (Stable): launch `./scripts/launch_hpc.sh prod` at constant LR after `warmup_steps`.
-- [ ] Stage 2 (Annealing, final 10–15% tokens): run WSD decay on high-density reasoning/math (`OpenR1-Math-220k`, `OpenThoughts3`) and clean code (`Python-Edu`).
+- [ ] Stage 2 (Annealing, final 10–15% tokens): swap `data_dir` to Stage-2 shards and run WSD decay.
+  - **Dataset cursor handling on shard swap**: `MemmapShardDataset` persists `{shard_idx, token_offset, epoch}` in `rank_<r>_state.pt`. Add an explicit flag/behavior to reset the dataset cursor to `{shard_idx: 0, token_offset: 0, epoch: 0}` on shard swap while preserving model, optimizer, step, and WSD scheduler state.
 
 **Acceptance Gates**
-- [ ] `tests/test_wsd.py`: schedule math + exact checkpoint resume across warmup, stable, and decay boundaries.
-- [ ] Measurable held-out val PPL drop during annealing on math, code, and prose.
+- [ ] `tests/test_wsd.py`: schedule math + exact checkpoint resume across warmup, stable, and decay boundaries (including shard-swap cursor reset).
+- [ ] **Controlled annealing gate**: Stage-2 WSD decay achieves lower held-out val PPL on math, code, and prose than a **matched Stage-1-mix control run** (identical WSD decay on Stage-1 shards, isolating data-quality gain from LR decay alone).
+- [ ] Clean decontamination report covering `arc_challenge`, `hellaswag`, `gsm8k`, and `MATH`.
 
 ## Phase 7 — Post-Training Stack (1.1B)
 
@@ -53,44 +64,65 @@
 - Strictly ultra-clean, zero-filler demonstrations: multi-turn chat, `<|think|>` reasoning traces, grounded/tool-use demonstrations (with tool-output loss masking), and ~5–10% calibrated abstention examples.
 
 **Tasks**
-- [ ] Add structured tool-call/tool-response formatting (`<|tool_call|>` / `<|tool_response|>` or ChatML `tool` role); mask all tool-response tokens with `labels = -100`.
+- [ ] Structured tool-call/tool-response formatting: **all `50,304` IDs in `looped_50k` are already occupied** — adding new `<|tool_call|>` / `<|tool_response|>` special tokens *after* pretraining requires resizing `tok_emb`/`lm_head` and violates frozen `vocab_size=50304`. Either (a) **use the ChatML `tool` role** (`<|im_start|>tool\n...<|im_end|>\n` using existing IDs `2`/`3` plus structured JSON/XML tool-call blocks inside assistant turns), or (b) reserve slots **before** Phase 5/6 pretraining if retraining the tokenizer. Mask all tool-response tokens with `labels = -100`.
 - [ ] Build `configs/sft_prod.yaml` mix: SmolTalk / Tulu-3-SFT-Mix general chat, grounded QA/RAG with citations, multi-turn tool use, ~5–10% honesty/abstention on unanswerable/missing-context/false-premise prompts, ~15% `<|think|>...<|/think|>` reasoning traces.
 
 **Acceptance Gate**
 - [ ] `tests/test_sft_tools.py`: 100% of system, user, tool-response, and `<|pad|>` tokens masked (`-100`); assistant text, `<|think|>`, `<|/think|>`, tool-call invocations, and closing `<|im_end|>` unmasked.
+- [ ] Eval gate vs. Phase 6 base: tool-call JSON/schema validity `≥ 90%` on held-out tool-use prompts; held-out unanswerable-prompt abstention rate `≥ 70%` with answerable-prompt false-abstention rate `≤ 10%`; positive gain on `arc_challenge`, `hellaswag`, `gsm8k`, and `MATH` over base checkpoint (exact deltas logged).
 
-### 7B — Verifiable-Reward RL / DAPO & Dr. GRPO (`scripts/rlvr.py`, `src/looped_tf/verifiers.py`)
+### 7B — Verifiable-Reward RL / DAPO vs. Dr. GRPO (`scripts/rlvr.py`, `src/looped_tf/verifiers.py`)
 
 **Tasks**
-- [ ] Critic-free RLVR (`G ∈ {4, 8}` completions/prompt, KL regularization to SFT reference), replacing vanilla GRPO defaults with DAPO & Dr. GRPO fixes:
-  - **Clip-Higher (DAPO)**: asymmetric clip bounds (`ε_low = 0.2`, `ε_high = 0.28`) to prevent entropy collapse.
-  - **Unbiased Advantage & Token-Level Loss (Dr. GRPO / DAPO)**: `Â_i = r_i - mean(r)` (no `1/|y_i|` or group-std division); normalize loss over total batch tokens.
-  - **Dynamic Sampling (DAPO)**: drop/resample prompt groups where all `G` completions score identically (`0%` or `100%`).
-  - **GSPO note**: if upcycling to `4B` MoE later (Phase 8), switch to sequence-level importance ratios.
+- [ ] Critic-free RLVR (`G ∈ {4, 8}` completions/prompt), selecting **one** explicitly configured objective rather than mixing incompatible defaults:
+  - **DAPO**: **drops the KL penalty (`β_KL = 0`)**, uses asymmetric **Clip-Higher** bounds (`ε_low = 0.2`, `ε_high = 0.28`), **token-level loss** (averaged over all valid generated tokens in the batch), **dynamic sampling** (drop/resample prompt groups where all `G` completions score identically), and group-normalized advantages `(r_i - mean(r)) / (std(r) + ε)`.
+  - **Dr. GRPO**: removes `1/|y_i|` length normalization (divides sequence loss by a **fixed constant** `max_tokens`) and removes group-std division (`Â_i = r_i - mean(r)`). KL regularization to SFT reference is optional (`β_KL ≥ 0`) and explicitly configured.
+  - **Policy depth contract for log-probs**: Because `PreludeCoreCodaLM` has variable recurrence depth `r`, rollouts **must record the executed depth(s)** (either fixed `r = default_r` or per-token exit depths `r_t` under CDB) and replay the **exact same depth(s)** when computing `π_old(y|x)`, `π_θ(y|x)`, and (if used) `π_ref(y|x)` so importance ratios `π_θ / π_old` remain unbiased (`1.0` at step 0).
+  - **GSPO note**: if upcycling to MoE later (Phase 8), switch to sequence-level importance ratios.
 - [ ] Deterministic verifiers in `src/looped_tf/verifiers.py`: math (`sympy` + boxed extraction), code (sandboxed Python + timeouts + unit tests), tool use (strict JSON/schema validation).
 - [ ] **Unpenalized CoT (Mandatory)**: score final answer after `<|/think|>` only; never attach length/style/monitor penalties to `<|think|>...<|/think|>` or penalize CDB exit depth `r_t`.
-- [ ] **Asymmetric Calibration Reward**: `+1.0` verified correct, `0.0` explicit well-formatted abstention, `-1.0` confident incorrect (incentivizes abstention at confidence `< 50%`).
+- [ ] **Calibration Reward & Malformed Output Handling** (avoiding 1.1B abstention collapse):
+  - At 1.1B scale, accuracy `p` on hard math/reasoning can be `< 50%`, so naive `+1.0 / 0.0 / -1.0` yields `E[r] = 2p - 1 < 0` and causes **abstention collapse** (always abstaining).
+  - Mitigate by separating answerable vs. unanswerable prompt rewards (or tuning `r_abstain` / wrong-answer penalty relative to baseline accuracy `p_0`, e.g. mild penalty or reward-shaping threshold `< p_0`), monitoring abstention rate + selective accuracy on answerable sets, and assigning **malformed / unparseable / truncated outputs** a strictly worse penalty than abstention (e.g., `-1.0` vs. abstention) so the policy cannot reward-hack formatting errors.
 
 **Acceptance Gate**
-- [ ] `tests/test_rlvr.py`: unit tests for all verifiers + `+1 / 0 / -1` scoring; assert gradients flow through `<|think|>` via sequence-level outcome reward with zero auxiliary penalties on `<|think|>` or `r_t`; 2-step offline tiny-model GRPO smoke test (finite loss, valid KL, checkpoint save/reload).
+- [ ] `tests/test_rlvr.py`: unit tests for all verifiers, malformed-output scoring, DAPO (`β_KL = 0`, token-level norm, Clip-Higher) vs. Dr. GRPO (constant length norm, unscaled `r_i - mean(r)`) loss parity, and policy-depth replay (`π_θ / π_old == 1.0` at step 0); assert gradients flow through `<|think|>` via sequence-level outcome reward with zero auxiliary penalties on `<|think|>` or `r_t`; 2-step offline tiny-model smoke test (finite loss, checkpoint save/reload).
+- [ ] Eval gate vs. Phase 7A SFT: `≥ +5 pp` on held-out `gsm8k` or `MATH` (and non-regression on code/tool-use verifiers), with answerable-set abstention rate `≤ 15%` (no abstention collapse) and malformed-output rate `≤ 2%`.
 
 ### 7C — Pairwise Preference Tuning (`scripts/dpo.py`)
 
 **Tasks**
-- [ ] Post-RLVR DPO / SimPO on preference pairs (e.g., UltraFeedback), small `β ∈ [0.05, 0.1]` + small SFT NLL anchor on chosen responses to preserve RLVR gains.
+- [ ] Post-RLVR preference tuning on curated pairs (e.g., UltraFeedback), plus a small SFT NLL anchor on chosen responses to preserve RLVR gains:
+  - **DPO**: requires reference model `π_ref`, small **`β ∈ [0.05, 0.1]`**, using the same explicit **policy-depth contract** (matched fixed `r` or replayed `r_t`) for `π_θ` and `π_ref`.
+  - **SimPO** (reference-free alternative): length-normalized average log-prob per sequence with **`β ∈ [2.0, 2.5]`** and target reward margin `γ` (typically `γ / β ≈ 0.5`, i.e., `γ ≈ 1.0–1.4`) — do **not** use DPO's `0.05–0.1` scale for SimPO.
 
 **Acceptance Gate**
-- [ ] `tests/test_dpo.py`: DPO/SimPO loss parity, assistant-only masking on chosen/rejected pairs, 3-step offline smoke test with decreasing loss and `0` `torch.compile` recompiles.
+- [ ] `tests/test_dpo.py`: DPO (`β ∈ [0.05, 0.1]`) and SimPO (`β ∈ [2.0, 2.5]`) loss parity, assistant-only masking on chosen/rejected pairs, matched policy-depth log-prob evaluation, 3-step offline smoke test with decreasing loss and `0` `torch.compile` recompiles.
+- [ ] Eval gate vs. Phase 7B: held-out preference pair accuracy/margin improves (e.g. `≥ 60%` reward accuracy on held-out split) while `gsm8k`, `MATH`, and tool-use schema validity regress by `≤ 1.0 pp`.
 
 ### 7D — Adaptive Depth Calibration *(Optional, Post-Training / Inference — `src/looped_tf/halting.py`)*
 
 **Tasks**
-- [ ] Optional post-training calibration to avoid under-allocating recurrence loops on hard queries: either two-stage learned exit-gate training (entropy-regularized uniform prior → adaptive gate) or calibrating a per-domain `r_min` / exit threshold (`tau`) on ~200 unlabelled prompts.
+- [ ] **Default aligned path (no architecture/invariant conflict)**: calibrate per-domain `r_min` and KL exit threshold `tau` on ~200 unlabelled prompts using the frozen `halting_probe="coda"` probe and `ContinuousDepthBatcher`.
+- [ ] **Optional learned exit-gate caveat**: a two-stage entropy-regularized learned exit gate conflicts with both the frozen **`halting_probe="coda"`** invariant and the **Ouro/LoopLM rejection** recorded in `docs/RESEARCH_DOSSIER.md` (computing full vocab-logit exit distributions across `1..r_max` breaks flat-VRAM TBPTT during pretraining). If ever attempted as a separate post-training experiment, it must be explicitly approved as an opt-in override, operate strictly on hidden states (not full vocab logits at every loop step), and **add any new router/gate 2D parameter name to `_ADAMW_ONLY_TOKENS` in `src/looped_tf/optim.py`** so it routes to AdamW rather than Muon.
+
+**Acceptance Gate**
+- [ ] Calibrated CDB matches fixed `r=32` accuracy within `≤ 1.0 pp` on held-out `gsm8k`/`arc_challenge`/`hellaswag` while reducing mean executed Core steps by `≥ 25%` and reporting both mean exit depth and mean executed steps (with `padded_core_slots == 0`).
 
 ## Phase 8 — Optional Post-1.1B Scaling *(start only after Phase 7 is evaluated and green)*
 
-- [ ] Open-weights distillation (`scripts/distill_data.py`): batched vLLM on `3× A100-80GB` using Apache 2.0 teachers (e.g., research from internet best agents at that time) for targeted on-policy SFT/RLVR data.
-- [ ] Sparse upcycling (`1.1B` dense → `4B` MoE): branch from Phase 6 WSD stable checkpoint, duplicate FFNs to `E = 8` experts (top-2 active, load-balanced router), continue pretraining (~1.4B active FLOPs).
+- [ ] Open-weights distillation (`scripts/distill_data.py`): batched vLLM on `3× A100-80GB` using Apache 2.0 teachers (selected via current research) to generate **off-policy** teacher-distilled SFT/RLVR data (not on-policy student rollouts).
+  - **Tokenizer mismatch caveat**: student uses custom `looped_50k` (`vocab_size=50304`), so **logit/KL distillation is incompatible** with external teachers without cross-tokenizer alignment/projection; restrict to text/sequence-level distillation.
+  - **vLLM `TP=3` head-count divisibility**: while `prod_1b` itself (`n_heads=18, n_kv_heads=6`) is divisible by 3, many Apache 2.0 teachers use power-of-2 head counts (e.g., `n_kv_heads=4/8`, `n_heads=32/40/64`) that fail `tensor_parallel_size=3`. Select a teacher with `n_heads % 3 == 0` and `n_kv_heads % 3 == 0`, or run vLLM with `TP=1`/`TP=2` or data-parallel replicas.
+- [ ] Sparse upcycling (`1.1B` dense → MoE, `E = 8` experts, top-2 active): branch from Phase 6 WSD stable checkpoint, duplicate FFNs (`42.47M` params/layer in `prod_1b`: `d=2304, mlp=6144`), add load-balanced routers, and continue pretraining.
+  - **Realistic parameter counts** (computed from `configs/prod_1b.yaml`, `4-6-4`, `1,103,110,656` unique dense params):
+    - **Core-only MoE (`6` Core layers)**: **`~2.89B` total / `~1.36B` active** (`2,886,849,024` / `1,358,025,216`).
+    - **All-layers MoE (`14` physical layers: `4+6+4`)**: **`~5.27B` total / `~1.70B` active** (`5,265,166,848` / `1,697,911,296`).
+  - **Optimizer routing**: add MoE router 2D weights to `_ADAMW_ONLY_TOKENS` in `src/looped_tf/optim.py` so routers optimize with **AdamW** (not Muon).
+
+**Acceptance Gates**
+- [ ] Distillation: off-policy distilled dataset passes decontamination + verifier filters; student SFT/RLVR gains `≥ +3 pp` on target held-out math/code benchmarks over Phase 7 baseline without regressing abstention/tool-use gates.
+- [ ] MoE upcycling: offline unit test verifies router routing to AdamW, exact total/active param counts, and load-balancing loss; continued pretraining beats Phase 6 dense WSD checkpoint on held-out val PPL at matched tokens (with balanced expert utilization and no router collapse).
 
 ## Agent Operating Rules
 

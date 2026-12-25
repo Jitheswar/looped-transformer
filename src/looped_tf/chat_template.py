@@ -30,26 +30,71 @@ VALID_ROLES: frozenset[str] = frozenset({"system", "user", "assistant"})
 
 # Per-tokenizer cache of constant ChatML boundary token IDs (weak-keyed to prevent leaks).
 _BOUNDARY_CACHE: weakref.WeakKeyDictionary[
-    Any, tuple[tuple[int, ...], tuple[int, ...], dict[str, tuple[int, ...]]]
+    Any,
+    tuple[
+        tuple[int, ...],
+        tuple[int, ...],
+        dict[str, tuple[int, ...]],
+        int | None,
+        int | None,
+    ],
 ] = weakref.WeakKeyDictionary()
 
 
 def _get_boundary_tokens(
     tokenizer: LoopedTokenizer,
-) -> tuple[tuple[int, ...], tuple[int, ...], dict[str, tuple[int, ...]]]:
+) -> tuple[
+    tuple[int, ...],
+    tuple[int, ...],
+    dict[str, tuple[int, ...]],
+    int | None,
+    int | None,
+]:
     try:
         cached = _BOUNDARY_CACHE.get(tokenizer)
     except TypeError:
         cached = None
     if cached is not None:
         return cached
-    end_ids = tuple(tokenizer.encode(IM_END_TOKEN))
+    token_to_id_fn = getattr(tokenizer, "token_to_id", None)
+
+    im_end_id = getattr(tokenizer, "im_end_id", None)
+    if im_end_id is None and callable(token_to_id_fn):
+        im_end_id = token_to_id_fn(IM_END_TOKEN)
+    if im_end_id is None:
+        im_end_id = tokenizer.eos_id
+    end_ids = (int(im_end_id),)
+
     nl_ids = tuple(tokenizer.encode("\n"))
-    header_ids = {
-        role: tuple(tokenizer.encode(f"{IM_START_TOKEN}{role}\n"))
-        for role in ("system", "user", "assistant")
-    }
-    entry = (end_ids, nl_ids, header_ids)
+
+    im_start_id = getattr(tokenizer, "im_start_id", None)
+    if im_start_id is None and not hasattr(tokenizer, "im_start_id") and callable(token_to_id_fn):
+        im_start_id = token_to_id_fn(IM_START_TOKEN)
+    if im_start_id is not None:
+        header_ids = {
+            role: (int(im_start_id),) + tuple(tokenizer.encode(f"{role}\n"))
+            for role in ("system", "user", "assistant")
+        }
+    else:
+        header_ids = {
+            role: tuple(tokenizer.encode(f"{IM_START_TOKEN}{role}\n"))
+            for role in ("system", "user", "assistant")
+        }
+
+    think_start_id = getattr(tokenizer, "think_start_id", None)
+    if think_start_id is None and not hasattr(tokenizer, "think_start_id") and callable(token_to_id_fn):
+        think_start_id = token_to_id_fn(THINK_START_TOKEN)
+    think_end_id = getattr(tokenizer, "think_end_id", None)
+    if think_end_id is None and not hasattr(tokenizer, "think_end_id") and callable(token_to_id_fn):
+        think_end_id = token_to_id_fn(THINK_END_TOKEN)
+
+    entry = (
+        end_ids,
+        nl_ids,
+        header_ids,
+        None if think_start_id is None else int(think_start_id),
+        None if think_end_id is None else int(think_end_id),
+    )
     try:
         _BOUNDARY_CACHE[tokenizer] = entry
     except TypeError:
@@ -72,13 +117,23 @@ def format_assistant_content(content: str, thinking: str | None = None) -> str:
     return content
 
 
-def _message_body(message: Mapping[str, Any]) -> tuple[str, str]:
+def _message_parts(message: Mapping[str, Any]) -> tuple[str, str | None, str]:
     role = _validate_role(message.get("role"))
     content = str(message.get("content", ""))
+    thinking_str: str | None = None
     if role == "assistant":
         thinking = message.get("thinking")
-        thinking_str = str(thinking) if thinking is not None else None
-        body = format_assistant_content(content, thinking=thinking_str)
+        if thinking is not None:
+            candidate = str(thinking)
+            if candidate != "":
+                thinking_str = candidate
+    return role, thinking_str, content
+
+
+def _message_body(message: Mapping[str, Any]) -> tuple[str, str]:
+    role, thinking, content = _message_parts(message)
+    if role == "assistant":
+        body = format_assistant_content(content, thinking=thinking)
     else:
         body = content
     return role, body
@@ -107,22 +162,35 @@ def encode_chat_tokens(
 ) -> tuple[list[int], list[bool]]:
     """Encode a conversation piece-by-piece, returning ``(token_ids, is_assistant_target)``.
 
-    Encoding each boundary segment separately prevents BPE merges across ``<|im_start|>role\\n``,
-    response content, ``<|im_end|>``, and trailing ``\\n``. Assistant body tokens (including
-    ``<|think|>``, reasoning text, ``<|/think|>``, and final answer) and the closing
-    ``<|im_end|>`` token are marked ``True``; everything else is marked ``False``.
+    Structural ChatML boundary tokens (``<|im_start|>``, ``<|im_end|>``,
+    ``<|think|>``, ``<|/think|>``) are inserted directly by token ID while
+    message ``content`` and ``thinking`` text are encoded strictly as ordinary
+    text so literal special tokens inside messages cannot forge turns or emit
+    spurious stop tokens. Assistant body tokens and the closing turn-end token
+    are marked ``True``; everything else is marked ``False``.
     """
     tokens: list[int] = []
     mask: list[bool] = []
-    end_ids, nl_ids, header_map = _get_boundary_tokens(tokenizer)
+    end_ids, nl_ids, header_map, think_start_id, think_end_id = _get_boundary_tokens(tokenizer)
     end_false = [False] * len(end_ids)
     end_true = [True] * len(end_ids)
     nl_false = [False] * len(nl_ids)
 
     for message in messages:
-        role, body = _message_body(message)
+        role, thinking, content = _message_parts(message)
         header_ids = header_map[role]
-        body_ids = tokenizer.encode(body) if body else []
+        if thinking is not None:
+            if think_start_id is not None and think_end_id is not None:
+                body_ids = (
+                    [think_start_id]
+                    + tokenizer.encode(f"\n{thinking}\n")
+                    + [think_end_id]
+                    + tokenizer.encode(f"\n{content}")
+                )
+            else:
+                body_ids = tokenizer.encode(format_assistant_content(content, thinking=thinking))
+        else:
+            body_ids = tokenizer.encode(content) if content else []
 
         tokens.extend(header_ids)
         mask.extend([False] * len(header_ids))
@@ -149,52 +217,76 @@ def _encode_chat_tokens_batch(
     tokenizer: LoopedTokenizer,
 ) -> list[tuple[list[int], list[bool]]]:
     """Encode a batch of conversations using native ``encode_batch`` when available."""
-    end_ids, nl_ids, header_map = _get_boundary_tokens(tokenizer)
+    end_ids, nl_ids, header_map, think_start_id, think_end_id = _get_boundary_tokens(tokenizer)
     end_false = [False] * len(end_ids)
     end_true = [True] * len(end_ids)
     nl_false = [False] * len(nl_ids)
+    has_think_ids = think_start_id is not None and think_end_id is not None
 
-    all_bodies: list[str] = []
-    parsed_convs: list[list[tuple[str, int]]] = []
+    all_segments: list[str] = []
+    parsed_convs: list[list[tuple[str, int, int]]] = []
     for messages in conversations:
-        items: list[tuple[str, int]] = []
+        items: list[tuple[str, int, int]] = []
         for message in messages:
-            role, body = _message_body(message)
-            if body:
-                items.append((role, len(all_bodies)))
-                all_bodies.append(body)
+            role, thinking, content = _message_parts(message)
+            if thinking is not None:
+                if has_think_ids:
+                    t_idx = len(all_segments)
+                    all_segments.append(f"\n{thinking}\n")
+                    c_idx = len(all_segments)
+                    all_segments.append(f"\n{content}")
+                    items.append((role, t_idx, c_idx))
+                else:
+                    c_idx = len(all_segments)
+                    all_segments.append(format_assistant_content(content, thinking=thinking))
+                    items.append((role, -1, c_idx))
+            elif content:
+                c_idx = len(all_segments)
+                all_segments.append(content)
+                items.append((role, -1, c_idx))
             else:
-                items.append((role, -1))
+                items.append((role, -1, -1))
         parsed_convs.append(items)
 
-    if all_bodies:
+    if all_segments:
         batch_fn = getattr(tokenizer, "encode_batch", None)
         if batch_fn is not None:
-            encoded_bodies = batch_fn(all_bodies)
+            encoded_segments = batch_fn(all_segments)
         else:
-            encoded_bodies = [tokenizer.encode(b) for b in all_bodies]
+            encoded_segments = [tokenizer.encode(s) for s in all_segments]
     else:
-        encoded_bodies = []
+        encoded_segments = []
 
     results: list[tuple[list[int], list[bool]]] = []
     for items in parsed_convs:
         tokens: list[int] = []
         mask: list[bool] = []
-        for role, body_idx in items:
+        for role, t_idx, c_idx in items:
             header_ids = header_map[role]
-            body_ids = encoded_bodies[body_idx] if body_idx >= 0 else ()
             tokens.extend(header_ids)
             mask.extend([False] * len(header_ids))
-            if role == "assistant":
-                if body_ids:
-                    tokens.extend(body_ids)
-                    mask.extend([True] * len(body_ids))
+
+            is_asst = role == "assistant"
+            if t_idx >= 0:
+                assert think_start_id is not None and think_end_id is not None
+                think_seg = encoded_segments[t_idx]
+                content_seg = encoded_segments[c_idx]
+                tokens.append(think_start_id)
+                tokens.extend(think_seg)
+                tokens.append(think_end_id)
+                tokens.extend(content_seg)
+                body_len = 2 + len(think_seg) + len(content_seg)
+                mask.extend([is_asst] * body_len)
+            elif c_idx >= 0:
+                content_seg = encoded_segments[c_idx]
+                if content_seg:
+                    tokens.extend(content_seg)
+                    mask.extend([is_asst] * len(content_seg))
+
+            if is_asst:
                 tokens.extend(end_ids)
                 mask.extend(end_true)
             else:
-                if body_ids:
-                    tokens.extend(body_ids)
-                    mask.extend([False] * len(body_ids))
                 tokens.extend(end_ids)
                 mask.extend(end_false)
             tokens.extend(nl_ids)
@@ -211,7 +303,8 @@ def encode_chat_prompt(
     """Encode chat history using the exact same turn-by-turn tokenization as SFT training."""
     tokens, _ = encode_chat_tokens(messages, tokenizer)
     if add_generation_prompt:
-        tokens.extend(tokenizer.encode(f"{IM_START_TOKEN}assistant\n"))
+        _, _, header_map, _, _ = _get_boundary_tokens(tokenizer)
+        tokens.extend(header_map["assistant"])
     return tokens
 
 
