@@ -4,121 +4,31 @@
 from __future__ import annotations
 
 import argparse
-import gzip
+import array
 import hashlib
 import json
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 import numpy as np
-import yaml
+
+from looped_tf.data_mix import (
+    DomainSpec,
+    MixConfig,
+    iter_documents,
+    load_mix_config,
+    validate_mix_config,
+)
+from looped_tf.decontaminate import DecontaminationIndex, build_decontamination_index
+from looped_tf.tokenizer import LoopedTokenizer
 
 
-@dataclass
-class DomainSpec:
-    """Single domain input specification with mixing weight."""
-
-    name: str
-    path: str
-    weight: float = 1.0
-    text_field: str = "text"
-
-
-class TokenizerAdapter:
-    """Minimal fast tokenizer wrapper supporting tiktoken encodings and byte-level fallback."""
+class TokenizerAdapter(LoopedTokenizer):
+    """Backward-compatible alias for `LoopedTokenizer`."""
 
     def __init__(self, encoding_name: str = "gpt2", vocab_size_override: int | None = None) -> None:
+        super().__init__(spec=encoding_name, vocab_size_override=vocab_size_override)
         self.encoding_name = encoding_name
-        if encoding_name == "byte":
-            self._enc = None
-            self.vocab_size = 257 if vocab_size_override is None else vocab_size_override
-            self.eos_id = 256
-        else:
-            import tiktoken
-
-            enc = tiktoken.get_encoding(encoding_name)
-            self._enc = enc
-            self.vocab_size = enc.n_vocab if vocab_size_override is None else vocab_size_override
-            self.eos_id = int(enc.eot_token)
-
-    def encode(self, text: str) -> list[int]:
-        if self._enc is None:
-            return list(text.encode("utf-8", errors="ignore"))
-        return self._enc.encode(text, disallowed_special=())
-
-
-def _iter_txt_documents(path: Path) -> Iterator[str]:
-    """Stream non-empty lines (or blank-line-separated paragraphs if blank lines exist)."""
-    with path.open("r", encoding="utf-8", errors="ignore") as f:
-        for line in f:
-            stripped = line.strip()
-            if stripped:
-                yield stripped
-
-
-def _iter_jsonl_documents(path: Path, text_field: str) -> Iterator[str]:
-    opener = gzip.open if path.suffix == ".gz" else open
-    with opener(path, "rt", encoding="utf-8", errors="ignore") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            obj = json.loads(line)
-            if isinstance(obj, dict) and text_field in obj:
-                val = obj[text_field]
-                if isinstance(val, str) and val:
-                    yield val
-
-
-def _iter_parquet_documents(path: Path, text_field: str) -> Iterator[str]:
-    import pyarrow.parquet as pq  # type: ignore[import-not-found]
-
-    pf = pq.ParquetFile(path)
-    for rg_idx in range(pf.num_row_groups):
-        table = pf.read_row_group(rg_idx, columns=[text_field])
-        for val in table.column(text_field).to_pylist():
-            if isinstance(val, str) and val:
-                yield val
-
-
-def _iter_hf_documents(spec: str, text_field: str) -> Iterator[str]:
-    """Stream a HuggingFace dataset specified as `hf:<name>[:<config>][@<split>]`."""
-    from datasets import load_dataset  # type: ignore[import-not-found]
-
-    raw = spec[len("hf:") :]
-    split = "train"
-    if "@" in raw:
-        raw, split = raw.rsplit("@", 1)
-    config_name: str | None = None
-    if ":" in raw:
-        ds_name, config_name = raw.split(":", 1)
-    else:
-        ds_name = raw
-    ds = load_dataset(ds_name, config_name, split=split, streaming=True)
-    for row in ds:
-        val = row.get(text_field)
-        if isinstance(val, str) and val:
-            yield val
-
-
-def iter_documents(source: str, text_field: str = "text") -> Iterator[str]:
-    """Yield text documents from a local file (.txt/.jsonl/.jsonl.gz/.parquet) or `hf:` dataset."""
-    if source.startswith("hf:"):
-        yield from _iter_hf_documents(source, text_field)
-        return
-
-    path = Path(source)
-    if not path.exists():
-        raise FileNotFoundError(f"Input source not found: {source}")
-
-    name_lower = path.name.lower()
-    if name_lower.endswith(".jsonl") or name_lower.endswith(".jsonl.gz"):
-        yield from _iter_jsonl_documents(path, text_field)
-    elif name_lower.endswith(".parquet"):
-        yield from _iter_parquet_documents(path, text_field)
-    else:
-        yield from _iter_txt_documents(path)
 
 
 def _route_is_val(doc_idx: int, domain_name: str, val_ratio: float, seed: int) -> bool:
@@ -134,39 +44,89 @@ def _route_is_val(doc_idx: int, domain_name: str, val_ratio: float, seed: int) -
 
 
 class _ShardWriter:
-    """Incrementally writes flat fixed-size binary token shards (`<split>_0000.bin`)."""
+    """Incrementally writes flat fixed-size binary token shards with bounded RAM.
 
-    def __init__(self, output_dir: Path, split: str, shard_size: int, dtype: np.dtype) -> None:
+    Flushes compact ``array.array`` chunks (<= 1M tokens, ~2-4 MB) directly to the
+    active ``<split>_NNNN.bin`` file and rotates files strictly at ``shard_size``.
+    """
+
+    def __init__(
+        self,
+        output_dir: Path,
+        split: str,
+        shard_size: int,
+        dtype: np.dtype,
+        flush_tokens: int = 1_048_576,
+    ) -> None:
         self.output_dir = output_dir
         self.split = split
-        self.shard_size = shard_size
-        self.dtype = dtype
+        self.shard_size = int(shard_size)
+        self.dtype = np.dtype(dtype)
+        self.flush_tokens = max(1, min(int(flush_tokens), self.shard_size))
+
+        if self.dtype == np.dtype(np.uint16):
+            self._typecode = "H"
+        elif self.dtype == np.dtype(np.uint32):
+            self._typecode = "I"
+        else:
+            raise ValueError(f"Unsupported shard dtype: {self.dtype}")
+
         self.shard_idx = 0
-        self.buffer: list[int] = []
+        self._cur_file = None
+        self._cur_filename = ""
+        self._cur_shard_tokens = 0
+        self._buffer: array.array[int] = array.array(self._typecode)
         self.shards: list[dict[str, Any]] = []
         self.total_tokens = 0
 
-    def _flush_chunk(self, arr: np.ndarray) -> None:
-        filename = f"{self.split}_{self.shard_idx:04d}.bin"
-        out_path = self.output_dir / filename
-        arr.tofile(out_path)
-        n = int(arr.size)
-        self.shards.append({"file": filename, "num_tokens": n})
+    @property
+    def pending_total_tokens(self) -> int:
+        """Total tokens accepted so far, including unflushed in-memory buffer."""
+        return self.total_tokens + len(self._buffer)
+
+    def _open_shard(self) -> None:
+        if self._cur_file is None:
+            self._cur_filename = f"{self.split}_{self.shard_idx:04d}.bin"
+            self._cur_file = (self.output_dir / self._cur_filename).open("wb")
+            self._cur_shard_tokens = 0
+
+    def _flush_buffer(self) -> None:
+        if not self._buffer:
+            return
+        self._open_shard()
+        assert self._cur_file is not None
+        self._buffer.tofile(self._cur_file)
+        n = len(self._buffer)
+        self._cur_shard_tokens += n
         self.total_tokens += n
-        self.shard_idx += 1
+        del self._buffer[:]
+
+    def _rotate_shard(self) -> None:
+        self._flush_buffer()
+        if self._cur_file is not None:
+            self._cur_file.close()
+            self._cur_file = None
+            self.shards.append({"file": self._cur_filename, "num_tokens": int(self._cur_shard_tokens)})
+            self.shard_idx += 1
+            self._cur_shard_tokens = 0
 
     def write(self, tokens: list[int]) -> None:
-        self.buffer.extend(tokens)
-        while len(self.buffer) >= self.shard_size:
-            chunk = np.asarray(self.buffer[: self.shard_size], dtype=self.dtype)
-            self._flush_chunk(chunk)
-            del self.buffer[: self.shard_size]
+        pos = 0
+        n_tok = len(tokens)
+        while pos < n_tok:
+            remaining_in_shard = self.shard_size - (self._cur_shard_tokens + len(self._buffer))
+            take = min(n_tok - pos, remaining_in_shard)
+            self._buffer.extend(tokens[pos : pos + take])
+            pos += take
+
+            if self._cur_shard_tokens + len(self._buffer) >= self.shard_size:
+                self._rotate_shard()
+            elif len(self._buffer) >= self.flush_tokens:
+                self._flush_buffer()
 
     def close(self) -> None:
-        if self.buffer:
-            chunk = np.asarray(self.buffer, dtype=self.dtype)
-            self._flush_chunk(chunk)
-            self.buffer.clear()
+        if self._buffer or self._cur_file is not None:
+            self._rotate_shard()
 
 
 def _parse_domain_cli(raw: str) -> DomainSpec:
@@ -191,56 +151,74 @@ def _parse_domain_cli(raw: str) -> DomainSpec:
 
 
 def load_domains_from_yaml(path: str | Path) -> list[DomainSpec]:
-    with Path(path).open("r", encoding="utf-8") as f:
-        raw = yaml.safe_load(f) or {}
-    entries = raw.get("domains", raw) if isinstance(raw, dict) else raw
-    if not isinstance(entries, list) or not entries:
-        raise ValueError(f"Expected non-empty 'domains' list in {path}")
-    domains: list[DomainSpec] = []
-    for entry in entries:
-        if not isinstance(entry, dict) or "name" not in entry or "path" not in entry:
-            raise ValueError(f"Each domain entry needs 'name' and 'path', got {entry!r}")
-        w = float(entry.get("weight", 1.0))
-        if w <= 0.0:
-            raise ValueError(f"Domain weight must be > 0 for {entry['name']!r}, got {w}")
-        domains.append(
-            DomainSpec(
-                name=str(entry["name"]),
-                path=str(entry["path"]),
-                weight=w,
-                text_field=str(entry.get("text_field", "text")),
-            )
-        )
-    return domains
+    """Backward-compatible helper returning only `domains` from a mix YAML."""
+    return load_mix_config(path).domains
 
 
 def prepare_dataset(
     output_dir: str | Path,
     domains: list[DomainSpec],
     encoding_name: str = "gpt2",
+    tokenizer_spec: str | None = None,
     shard_size: int = 100_000_000,
     val_ratio: float = 0.05,
+    val_tokens: int | None = None,
     val_input: str | None = None,
     val_text_field: str = "text",
     max_tokens: int | None = None,
     seed: int = 42,
     vocab_size_override: int | None = None,
+    dtype_override: str | None = None,
+    decontaminate_index: str | Path | DecontaminationIndex | None = None,
+    decontaminate_benchmarks: list[str] | None = None,
+    encode_batch_size: int = 1024,
 ) -> dict[str, Any]:
     """Tokenize and mix domains into binary train/val shards and write `meta.json`."""
     if not domains:
         raise ValueError("At least one domain source must be provided")
     if shard_size < 1:
         raise ValueError(f"shard_size must be >= 1, got {shard_size}")
+    if val_tokens is not None and val_tokens < 0:
+        raise ValueError(f"val_tokens must be >= 0, got {val_tokens}")
+    if encode_batch_size < 1:
+        raise ValueError(f"encode_batch_size must be >= 1, got {encode_batch_size}")
+
+    resolved_tok_spec = tokenizer_spec if tokenizer_spec is not None else encoding_name
 
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    tokenizer = TokenizerAdapter(
-        encoding_name=encoding_name,
+    tokenizer = LoopedTokenizer(
+        spec=resolved_tok_spec,
         vocab_size_override=vocab_size_override,
     )
-    dtype_name = "uint16" if tokenizer.vocab_size < 65536 else "uint32"
+    if dtype_override is not None:
+        if dtype_override not in ("uint16", "uint32"):
+            raise ValueError(f"Unsupported dtype {dtype_override!r}; expected 'uint16' or 'uint32'")
+        if dtype_override == "uint16" and tokenizer.vocab_size > 65535:
+            raise ValueError(
+                f"vocab_size ({tokenizer.vocab_size}) exceeds uint16 max (65535); use 'uint32'."
+            )
+        dtype_name = dtype_override
+    else:
+        dtype_name = "uint16" if tokenizer.vocab_size < 65536 else "uint32"
     np_dtype = np.uint16 if dtype_name == "uint16" else np.uint32
+
+    decontam: DecontaminationIndex | None = None
+    if isinstance(decontaminate_index, DecontaminationIndex):
+        decontam = decontaminate_index
+    elif decontaminate_index is not None and Path(decontaminate_index).is_file():
+        decontam = DecontaminationIndex.load(decontaminate_index)
+    elif decontaminate_benchmarks:
+        decontam = build_decontamination_index(
+            decontaminate_benchmarks,
+            cache_path=decontaminate_index,
+        )
+    elif decontaminate_index is not None:
+        raise FileNotFoundError(
+            f"Decontamination index not found at {decontaminate_index} and no "
+            "--decontaminate-benchmarks provided to build it."
+        )
 
     train_writer = _ShardWriter(out_dir, "train", shard_size=shard_size, dtype=np_dtype)
     val_writer = _ShardWriter(out_dir, "val", shard_size=shard_size, dtype=np_dtype)
@@ -250,16 +228,59 @@ def prepare_dataset(
     domain_weights = {d.name: float(p) for d, p in zip(domains, probs)}
     domain_token_counts = {d.name: 0 for d in domains}
     domain_doc_counts = {d.name: 0 for d in domains}
+    docs_seen = 0
+    docs_dropped_decontam = 0
 
     rng = np.random.default_rng(seed)
-    iterators = [iter_documents(d.path, text_field=d.text_field) for d in domains]
+    iterators = [
+        iter_documents(
+            d.path,
+            text_field=d.text_field,
+            data_dirs=d.data_dirs,
+            doc_format=d.doc_format,
+        )
+        for d in domains
+    ]
     exhausted = [False] * len(domains)
 
     use_explicit_val = val_input is not None
     total_written = 0
+    hit_max_tokens = False
+    pending_docs: list[tuple[DomainSpec, str, int, int]] = []
+    pending_seen = 0
+    pending_dropped = 0
+
+    def _flush_pending() -> None:
+        nonlocal docs_seen, docs_dropped_decontam, total_written, hit_max_tokens
+        if not pending_docs:
+            return
+        encoded_batch = tokenizer.encode_batch([item[1] for item in pending_docs])
+        for (dom_item, _doc_item, seen_delta, dropped_delta), tokens in zip(pending_docs, encoded_batch):
+            if max_tokens is not None and total_written >= max_tokens:
+                hit_max_tokens = True
+                break
+            docs_seen += seen_delta
+            docs_dropped_decontam += dropped_delta
+            tokens.append(tokenizer.eos_id)
+            doc_num = domain_doc_counts[dom_item.name]
+            domain_doc_counts[dom_item.name] += 1
+
+            route_val = (
+                not use_explicit_val
+                and _route_is_val(doc_num, dom_item.name, val_ratio, seed)
+                and (val_tokens is None or val_writer.pending_total_tokens < val_tokens)
+            )
+            if route_val:
+                val_writer.write(tokens)
+            else:
+                train_writer.write(tokens)
+
+            domain_token_counts[dom_item.name] += len(tokens)
+            total_written += len(tokens)
+        pending_docs.clear()
 
     while True:
-        if max_tokens is not None and total_written >= max_tokens:
+        if hit_max_tokens or (max_tokens is not None and total_written >= max_tokens):
             break
 
         if max_tokens is None:
@@ -280,7 +301,12 @@ def prepare_dataset(
                 exhausted[d_idx] = True
                 continue
             # Cycle exhausted domain when oversampling to reach max_tokens.
-            iterators[d_idx] = iter_documents(dom.path, text_field=dom.text_field)
+            iterators[d_idx] = iter_documents(
+                dom.path,
+                text_field=dom.text_field,
+                data_dirs=dom.data_dirs,
+                doc_format=dom.doc_format,
+            )
             try:
                 doc = next(iterators[d_idx])
             except StopIteration:
@@ -289,33 +315,73 @@ def prepare_dataset(
                     break
                 continue
 
-        tokens = tokenizer.encode(doc)
-        tokens.append(tokenizer.eos_id)
-        doc_num = domain_doc_counts[dom.name]
-        domain_doc_counts[dom.name] += 1
+        pending_seen += 1
+        if decontam is not None and decontam.is_contaminated(doc):
+            pending_dropped += 1
+            continue
 
-        if not use_explicit_val and _route_is_val(doc_num, dom.name, val_ratio, seed):
-            val_writer.write(tokens)
-        else:
-            train_writer.write(tokens)
+        pending_docs.append((dom, doc, pending_seen, pending_dropped))
+        pending_seen = 0
+        pending_dropped = 0
+        if len(pending_docs) >= encode_batch_size:
+            _flush_pending()
 
-        domain_token_counts[dom.name] += len(tokens)
-        total_written += len(tokens)
+    if not hit_max_tokens:
+        _flush_pending()
+        if not hit_max_tokens:
+            docs_seen += pending_seen
+            docs_dropped_decontam += pending_dropped
 
     if use_explicit_val and val_input is not None:
+        val_pending: list[tuple[str, int, int]] = []
+        val_seen = 0
+        val_dropped = 0
+        hit_val_tokens = False
+
+        def _flush_val_pending() -> None:
+            nonlocal docs_seen, docs_dropped_decontam, hit_val_tokens
+            if not val_pending:
+                return
+            encoded_val = tokenizer.encode_batch([item[0] for item in val_pending])
+            for (_doc_item, seen_delta, dropped_delta), tokens in zip(val_pending, encoded_val):
+                if val_tokens is not None and val_writer.pending_total_tokens >= val_tokens:
+                    hit_val_tokens = True
+                    break
+                docs_seen += seen_delta
+                docs_dropped_decontam += dropped_delta
+                tokens.append(tokenizer.eos_id)
+                val_writer.write(tokens)
+            val_pending.clear()
+
         for doc in iter_documents(val_input, text_field=val_text_field):
-            tokens = tokenizer.encode(doc)
-            tokens.append(tokenizer.eos_id)
-            val_writer.write(tokens)
+            if hit_val_tokens or (val_tokens is not None and val_writer.pending_total_tokens >= val_tokens):
+                break
+            val_seen += 1
+            if decontam is not None and decontam.is_contaminated(doc):
+                val_dropped += 1
+                continue
+            val_pending.append((doc, val_seen, val_dropped))
+            val_seen = 0
+            val_dropped = 0
+            if len(val_pending) >= encode_batch_size:
+                _flush_val_pending()
+
+        if not hit_val_tokens:
+            _flush_val_pending()
+            if not hit_val_tokens:
+                docs_seen += val_seen
+                docs_dropped_decontam += val_dropped
 
     train_writer.close()
     val_writer.close()
 
+    drop_rate_pct = round(100.0 * docs_dropped_decontam / docs_seen, 6) if docs_seen > 0 else 0.0
     meta: dict[str, Any] = {
         "dtype": dtype_name,
         "vocab_size": int(tokenizer.vocab_size),
         "eos_id": int(tokenizer.eos_id),
-        "tokenizer": encoding_name,
+        "tokenizer": resolved_tok_spec,
+        "tokenizer_spec": resolved_tok_spec,
         "shard_size": int(shard_size),
         "train_shards": train_writer.shards,
         "val_shards": val_writer.shards,
@@ -323,6 +389,9 @@ def prepare_dataset(
         "total_val_tokens": int(val_writer.total_tokens),
         "domain_weights": domain_weights,
         "domain_token_counts": domain_token_counts,
+        "docs_seen": int(docs_seen),
+        "docs_dropped_decontam": int(docs_dropped_decontam),
+        "drop_rate_pct": float(drop_rate_pct),
     }
     meta_path = out_dir / "meta.json"
     with meta_path.open("w", encoding="utf-8") as f:
@@ -334,10 +403,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Prepare pre-tokenized binary memmap shards for looped-transformer pretraining."
     )
-    parser.add_argument("--output-dir", type=str, required=True)
+    parser.add_argument("--output-dir", type=str, default=None)
     parser.add_argument("--input", type=str, default=None, help="Single input source path or hf: spec.")
     parser.add_argument("--text-field", type=str, default="text")
-    parser.add_argument("--mix-config", type=str, default=None, help="YAML file listing weighted domains.")
+    parser.add_argument(
+        "--config",
+        "--mix-config",
+        dest="mix_config",
+        type=str,
+        default=None,
+        help="YAML file listing weighted domains and optional sharding/tokenizer/decontam settings.",
+    )
     parser.add_argument(
         "--domain",
         action="append",
@@ -345,38 +421,134 @@ def main() -> None:
         help="Repeatable domain spec: name=path:weight",
     )
     parser.add_argument("--val-input", type=str, default=None, help="Optional explicit validation source.")
-    parser.add_argument("--val-ratio", type=float, default=0.05)
-    parser.add_argument("--encoding", type=str, default="gpt2", help="tiktoken encoding name or 'byte'.")
+    parser.add_argument("--val-ratio", type=float, default=None)
+    parser.add_argument("--val-tokens", type=int, default=None, help="Optional cap on total validation tokens.")
+    parser.add_argument(
+        "--tokenizer",
+        type=str,
+        default=None,
+        help="Tokenizer spec: 'hf:/path/to/tokenizer.json', tiktoken name ('gpt2'), or 'byte'.",
+    )
+    parser.add_argument(
+        "--encoding",
+        type=str,
+        default=None,
+        help="Backward-compatible alias for --tokenizer.",
+    )
+    parser.add_argument("--dtype", type=str, default=None, choices=["uint16", "uint32"])
     parser.add_argument("--vocab-size-override", type=int, default=None)
-    parser.add_argument("--shard-size", type=int, default=100_000_000)
+    parser.add_argument("--shard-size", type=int, default=None)
     parser.add_argument("--max-tokens", type=int, default=None)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--encode-batch-size",
+        type=int,
+        default=1024,
+        help="Documents accumulated per tokenizer.encode_batch() call (default: 1024).",
+    )
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument(
+        "--decontaminate-index",
+        type=str,
+        default=None,
+        help="Path to cached 13-gram decontamination index (.bin or .pkl).",
+    )
+    parser.add_argument(
+        "--decontaminate-benchmarks",
+        type=str,
+        default=None,
+        help="Comma-separated benchmark names (arc_challenge,hellaswag,gsm8k) or local JSONL paths.",
+    )
+    parser.add_argument(
+        "--validate-config",
+        action="store_true",
+        help="Validate YAML mix config schema, weights, and specs without downloading or writing shards.",
+    )
     args = parser.parse_args()
 
+    mix_cfg: MixConfig | None = load_mix_config(args.mix_config) if args.mix_config else None
+    if args.validate_config:
+        if mix_cfg is None:
+            parser.error("--validate-config requires --config / --mix-config")
+        report = validate_mix_config(mix_cfg, require_weights_sum_one=True, strict_paths=False)
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return
+
     domains: list[DomainSpec] = []
-    if args.mix_config:
-        domains.extend(load_domains_from_yaml(args.mix_config))
+    if mix_cfg is not None:
+        domains.extend(mix_cfg.domains)
     for raw in args.domain:
         domains.append(_parse_domain_cli(raw))
     if args.input:
         domains.append(DomainSpec(name="default", path=args.input, weight=1.0, text_field=args.text_field))
 
+    output_dir = args.output_dir or (mix_cfg.output_dir if mix_cfg is not None else None)
+    if not output_dir:
+        parser.error("--output-dir is required (either via CLI or YAML config)")
+
+    tok_spec = (
+        args.tokenizer
+        or args.encoding
+        or (mix_cfg.tokenizer if mix_cfg is not None else None)
+        or "gpt2"
+    )
+    shard_size = (
+        args.shard_size
+        if args.shard_size is not None
+        else (mix_cfg.shard_size_tokens if mix_cfg is not None and mix_cfg.shard_size_tokens is not None else 100_000_000)
+    )
+    val_ratio = (
+        args.val_ratio
+        if args.val_ratio is not None
+        else (mix_cfg.val_ratio if mix_cfg is not None and mix_cfg.val_ratio is not None else 0.05)
+    )
+    val_tokens = (
+        args.val_tokens
+        if args.val_tokens is not None
+        else (mix_cfg.val_tokens if mix_cfg is not None else None)
+    )
+    seed = (
+        args.seed
+        if args.seed is not None
+        else (mix_cfg.seed if mix_cfg is not None and mix_cfg.seed is not None else 42)
+    )
+    dtype_override = args.dtype or (mix_cfg.dtype if mix_cfg is not None else None)
+    decontam_index = args.decontaminate_index or (
+        mix_cfg.decontaminate_index if mix_cfg is not None else None
+    )
+    if args.decontaminate_benchmarks is not None:
+        decontam_benchmarks = [
+            b.strip() for b in args.decontaminate_benchmarks.split(",") if b.strip()
+        ]
+    elif mix_cfg is not None and mix_cfg.decontaminate_benchmarks:
+        decontam_benchmarks = list(mix_cfg.decontaminate_benchmarks)
+    else:
+        decontam_benchmarks = None
+
     meta = prepare_dataset(
-        output_dir=args.output_dir,
+        output_dir=output_dir,
         domains=domains,
-        encoding_name=args.encoding,
-        shard_size=args.shard_size,
-        val_ratio=args.val_ratio,
+        encoding_name=tok_spec,
+        tokenizer_spec=tok_spec,
+        shard_size=shard_size,
+        val_ratio=val_ratio,
+        val_tokens=val_tokens,
         val_input=args.val_input,
         val_text_field=args.text_field,
         max_tokens=args.max_tokens,
-        seed=args.seed,
+        seed=seed,
         vocab_size_override=args.vocab_size_override,
+        dtype_override=dtype_override,
+        decontaminate_index=decontam_index,
+        decontaminate_benchmarks=decontam_benchmarks,
+        encode_batch_size=args.encode_batch_size,
     )
     print(
-        f"Prepared {args.output_dir}: dtype={meta['dtype']}, vocab={meta['vocab_size']}, "
+        f"Prepared {output_dir}: dtype={meta['dtype']}, vocab={meta['vocab_size']}, "
+        f"tokenizer={meta['tokenizer_spec']}, "
         f"train_tokens={meta['total_train_tokens']:,} ({len(meta['train_shards'])} shards), "
-        f"val_tokens={meta['total_val_tokens']:,} ({len(meta['val_shards'])} shards)"
+        f"val_tokens={meta['total_val_tokens']:,} ({len(meta['val_shards'])} shards), "
+        f"docs_seen={meta['docs_seen']:,}, dropped={meta['docs_dropped_decontam']:,} "
+        f"({meta['drop_rate_pct']:.3f}%)"
     )
 
 
