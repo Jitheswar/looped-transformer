@@ -66,6 +66,11 @@
 **Acceptance Gate**
 - [ ] `tests/test_dpo.py`: DPO/SimPO loss parity, assistant-only masking on chosen/rejected pairs, 3-step offline smoke test with decreasing loss and `0` `torch.compile` recompiles.
 
+## Phase 8 — Optional Post-1.1B Scaling *(start only after Phase 7 is evaluated and green)*
+
+- [ ] Open-weights distillation (`scripts/distill_data.py`): batched vLLM on `3× A100-80GB` using Apache 2.0 teachers (e.g., research from internet best agents at that time) for targeted on-policy SFT/RLVR data.
+- [ ] Sparse upcycling (`1.1B` dense → `4B` MoE): branch from Phase 6 WSD stable checkpoint, duplicate FFNs to `E = 8` experts (top-2 active, load-balanced router), continue pretraining (~1.4B active FLOPs).
+
 ## Agent Operating Rules
 
 - **Offline-first testing**: lazy-import `datasets`/external hub deps; every new script ships a fast offline `pytest` smoke test.
