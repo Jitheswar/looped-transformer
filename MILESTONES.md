@@ -1,0 +1,79 @@
+# Looped Transformer — Milestones
+
+> Do not advance to the next phase until every acceptance gate in the current phase passes.
+
+## Frozen Invariants
+
+- **Architecture**: `Prelude -> Core -> Coda` (`src/looped_tf/{model,attention,blocks,halting,kv_cache}.py`).
+- **Tokenizer & Vocab**: `tokenizers/looped_50k/tokenizer.json`, `vocab_size = 50304`; reserved IDs `<|endoftext|>=0`, `<|pad|>=1`, `<|im_start|>=2`, `<|im_end|>=3`, `<|think|>=4`, `<|/think|>=5`.
+- **Adaptive Compute**: `halting_probe="coda"`, `RecycledFinalStateCache`, `ContinuousDepthBatcher`.
+- **Optimizer / Distributed / Loss**: Hybrid Muon + AdamW (`fused=True`), FSDP1 `FULL_SHARD`, Triton chunked `lm_head` + CE (`ignore_index=-100`).
+- **Target Hardware**: `3× NVIDIA A100-80GB` (240 GB VRAM).
+- **Test Baseline**: `.venv/bin/pytest -q` 100% green (`128+` tests, `0` `torch.compile` graph breaks or recompile warnings).
+
+## Phase 5 — HPC Pilot Canary (`configs/pilot_150m.yaml`) `[NEXT — JAN 27]`
+
+**Tasks**
+- [ ] Pack `data/pilot_mix_shards/` as uncompressed `.tar`, verify `sha256sum` on cluster, clone repo, install `.venv`, pass `./scripts/launch_hpc.sh pilot --dry-run`.
+- [ ] Pretrain 5,053 steps (2.98B tokens, ~13.9h): `./scripts/launch_hpc.sh pilot`.
+- [ ] Pilot SFT on `configs/sft_general.yaml`: `./scripts/launch_hpc.sh sft checkpoints/pilot_150m/model.safetensors`.
+- [ ] Adaptive-depth sanity check: `scripts/serve.py --checkpoint <sft_ckpt> --show-depth` — confirm exit depth `r_t` increases on math/code vs. simple prose.
+
+**Acceptance Gates**
+- [ ] Steps 1–100: `0` `torch.compile` recompiles, `0` NaN/Inf spikes, peak VRAM `≤ 55 GB/GPU`, steady MFU `≥ 30%`.
+- [ ] Smooth val loss convergence from `~10.8` (`ln 50304`) to target pilot PPL.
+- [ ] Clean preemption + `--resume auto` verified if cluster timeout occurs.
+
+## Phase 6 — 1.1B Pretraining & Mid-Training (`configs/prod_1b.yaml`)
+
+**Tasks**
+- [ ] Add WSD LR schedule (`lr_schedule: "wsd"`: linear warmup → constant stable LR → configurable decay) in `src/looped_tf/config.py` and `scripts/train.py` (enables pause/eval/budget extension or MoE upcycling).
+- [ ] Build 15B–30B token shards on HPC (FineWeb-Edu, StarCoderData / The Stack v2, FineMath, Cosmopedia v2).
+- [ ] Stage 1 (Stable): launch `./scripts/launch_hpc.sh prod` at constant LR after `warmup_steps`.
+- [ ] Stage 2 (Annealing, final 10–15% tokens): run WSD decay on high-density reasoning/math (`OpenR1-Math-220k`, `OpenThoughts3`) and clean code (`Python-Edu`).
+
+**Acceptance Gates**
+- [ ] `tests/test_wsd.py`: schedule math + exact checkpoint resume across warmup, stable, and decay boundaries.
+- [ ] Measurable held-out val PPL drop during annealing on math, code, and prose.
+
+## Phase 7 — Post-Training Stack (1.1B)
+
+### 7A — Grounded, Tool-Use & Abstention SFT (`src/looped_tf/chat_template.py`, `src/looped_tf/sft_data.py`, `scripts/sft.py`, `configs/sft_prod.yaml`)
+
+**Tasks**
+- [ ] Add structured tool-call/tool-response formatting (`<|tool_call|>` / `<|tool_response|>` or ChatML `tool` role); mask all tool-response tokens with `labels = -100`.
+- [ ] Build `configs/sft_prod.yaml` mix: SmolTalk / Tulu-3-SFT-Mix general chat, grounded QA/RAG with citations, multi-turn tool use, ~5–10% honesty/abstention on unanswerable/missing-context/false-premise prompts, ~15% `<|think|>...<|/think|>` reasoning traces.
+
+**Acceptance Gate**
+- [ ] `tests/test_sft_tools.py`: 100% of system, user, tool-response, and `<|pad|>` tokens masked (`-100`); assistant text, `<|think|>`, `<|/think|>`, tool-call invocations, and closing `<|im_end|>` unmasked.
+
+### 7B — Verifiable-Reward RL / GRPO (`scripts/rlvr.py`, `src/looped_tf/verifiers.py`)
+
+**Tasks**
+- [ ] Critic-free GRPO (`G ∈ {4, 8}` completions/prompt, group-normalized advantages, KL regularization to SFT reference).
+- [ ] Deterministic verifiers in `src/looped_tf/verifiers.py`: math (`sympy` + boxed extraction), code (sandboxed Python + timeouts + unit tests), tool use (strict JSON/schema validation).
+- [ ] **Unpenalized CoT (Mandatory)**: score final answer after `<|/think|>` only; never attach length/style/monitor penalties to `<|think|>...<|/think|>` or penalize CDB exit depth `r_t`.
+- [ ] **Asymmetric Calibration Reward**: `+1.0` verified correct, `0.0` explicit well-formatted abstention, `-1.0` confident incorrect (incentivizes abstention at confidence `< 50%`).
+
+**Acceptance Gate**
+- [ ] `tests/test_rlvr.py`: unit tests for all verifiers + `+1 / 0 / -1` scoring; assert gradients flow through `<|think|>` via sequence-level outcome reward with zero auxiliary penalties on `<|think|>` or `r_t`; 2-step offline tiny-model GRPO smoke test (finite loss, valid KL, checkpoint save/reload).
+
+### 7C — Pairwise Preference Tuning (`scripts/dpo.py`)
+
+**Tasks**
+- [ ] Post-RLVR DPO / SimPO on preference pairs (e.g., UltraFeedback), small `β ∈ [0.05, 0.1]` + small SFT NLL anchor on chosen responses to preserve RLVR gains.
+
+**Acceptance Gate**
+- [ ] `tests/test_dpo.py`: DPO/SimPO loss parity, assistant-only masking on chosen/rejected pairs, 3-step offline smoke test with decreasing loss and `0` `torch.compile` recompiles.
+
+## Phase 8 — Optional Post-1.1B Scaling *(start only after Phase 7 is evaluated and green)*
+
+- [ ] Open-weights distillation (`scripts/distill_data.py`): batched vLLM on `3× A100-80GB` using Apache 2.0 teachers (e.g., `gpt-oss-120b`, `Qwen3.8-27B`, `Gemma 4 31B`) for targeted on-policy SFT/RLVR data.
+- [ ] Sparse upcycling (`1.1B` dense → `4B` MoE): branch from Phase 6 WSD stable checkpoint, duplicate FFNs to `E = 8` experts (top-2 active, load-balanced router), continue pretraining (~1.4B active FLOPs).
+
+## Agent Operating Rules
+
+- **Offline-first testing**: lazy-import `datasets`/external hub deps; every new script ships a fast offline `pytest` smoke test.
+- **Benchmark-or-revert**: keep optimizations only with logged before/after speedup or VRAM win.
+- **Zero math drift**: never silently alter `vocab_size`, `halting_probe="coda"`, or pretraining loss math.
+- **Git hygiene**: keep `data/`, `runs/`, `checkpoints/` gitignored; always track `configs/`, `tokenizers/looped_50k/`, `tests/`.
