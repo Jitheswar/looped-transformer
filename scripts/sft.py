@@ -29,6 +29,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from looped_tf.chat_template import IGNORE_INDEX
 from looped_tf.checkpoint import (
+    NonFiniteCheckpointError,
     PreemptionSignalHandler,
     find_latest_checkpoint,
     load_training_checkpoint,
@@ -39,6 +40,7 @@ from looped_tf.model import PreludeCoreCodaLM
 from looped_tf.optim import build_optimizer
 from looped_tf.sampling import sample_depth_distributed
 from looped_tf.sft_data import SFTBatchLoader, SFTConfig, SFTDatasetSpec, load_sft_config
+from looped_tf.telemetry import NonFiniteTracker, sanitize_json_value
 from looped_tf.tokenizer import LoopedTokenizer
 from looped_tf.train_step import tbptt_forward_and_loss
 from looped_tf.blocks import TransformerBlock
@@ -177,7 +179,7 @@ def _peak_vram_mb(device: torch.device) -> float:
 
 def _write_jsonl(fp: Any | None, record: dict[str, Any]) -> None:
     if fp is not None:
-        fp.write(json.dumps(record) + "\n")
+        fp.write(json.dumps(sanitize_json_value(record), allow_nan=False) + "\n")
         fp.flush()
         os.fsync(fp.fileno())
 
@@ -433,6 +435,8 @@ def run_sft(
         )
 
     preempted_stop = False
+    nan_abort = False
+    nan_tracker = NonFiniteTracker(max_consecutive_nonfinite=5, grad_norm_spike_threshold=100.0)
     metrics_fp = (out_dir / "metrics.jsonl").open("a", encoding="utf-8") if is_main else None
     try:
         with PreemptionSignalHandler() as preemption:
@@ -446,7 +450,6 @@ def run_sft(
             for step in range(start_step, sft_cfg.max_steps):
                 current_lr = float(optimizer.param_groups[0]["lr"])
                 input_ids, labels = train_loader.next_batch(device=device)
-                asst_frac = float((labels != IGNORE_INDEX).sum().item()) / float(labels.numel())
 
                 r, aux_j = sample_depth_distributed(
                     config=model_cfg,
@@ -476,11 +479,23 @@ def run_sft(
                     )
                 grad_norm = float(grad_norm_t.item()) if torch.is_tensor(grad_norm_t) else float(grad_norm_t)
 
+                next_step = step + 1
+                health = nan_tracker.check_step(step=next_step, grad_norm=grad_norm)
+                for alert in health.alerts:
+                    if is_main:
+                        _write_jsonl(metrics_fp, {"type": "alert", **alert})
+                        print(f"[SFT ALERT step {alert['step']:4d}] {alert['kind']}: {alert['message']}")
+                if health.skip:
+                    optimizer.zero_grad(set_to_none=True)
+                    if health.fatal:
+                        nan_abort = True
+                        break
+                    continue
+
                 optimizer.step()
                 scheduler.step()
 
                 tokens_since_log += sft_cfg.batch_size * sft_cfg.seq_len * world_size
-                next_step = step + 1
                 final_step = next_step
 
                 should_log = (
@@ -492,6 +507,7 @@ def run_sft(
                 if should_log or preempted_now:
                     if device.type == "cuda":
                         torch.cuda.synchronize(device)
+                    asst_frac = float((labels != IGNORE_INDEX).sum().item()) / float(labels.numel())
                     elapsed = max(1e-6, time.perf_counter() - t_log)
                     tok_s = tokens_since_log / elapsed
                     peak_mb = _peak_vram_mb(device)
@@ -550,19 +566,32 @@ def run_sft(
                     t_log = time.perf_counter()
 
                 if sft_cfg.checkpoint_interval > 0 and next_step % sft_cfg.checkpoint_interval == 0:
-                    saved = save_training_checkpoint(
-                        checkpoint_root=ckpt_root,
-                        step=next_step,
-                        model=model,
-                        optimizer=optimizer,
-                        scheduler=scheduler,
-                        dataloader=train_loader,
-                        extra_generators=extra_gens,
-                        keep_last_n=sft_cfg.keep_last_n,
-                    )
-                    if is_main:
-                        print(f"Saved resumable SFT checkpoint to {saved}")
-                    last_saved_step = next_step
+                    try:
+                        saved = save_training_checkpoint(
+                            checkpoint_root=ckpt_root,
+                            step=next_step,
+                            model=model,
+                            optimizer=optimizer,
+                            scheduler=scheduler,
+                            dataloader=train_loader,
+                            extra_generators=extra_gens,
+                            keep_last_n=sft_cfg.keep_last_n,
+                        )
+                        if is_main:
+                            print(f"Saved resumable SFT checkpoint to {saved}")
+                        last_saved_step = next_step
+                    except NonFiniteCheckpointError as exc:
+                        if is_main:
+                            _write_jsonl(
+                                metrics_fp,
+                                {
+                                    "type": "alert",
+                                    "step": int(next_step),
+                                    "kind": "NONFINITE_CHECKPOINT_SKIPPED",
+                                    "message": str(exc),
+                                },
+                            )
+                            print(f"[SFT ALERT step {next_step:4d}] NONFINITE_CHECKPOINT_SKIPPED: {exc}")
                     t_log = time.perf_counter()
     finally:
         if metrics_fp is not None:
@@ -570,22 +599,26 @@ def run_sft(
             os.fsync(metrics_fp.fileno())
             metrics_fp.close()
 
-    if final_step > start_step and last_saved_step != final_step:
-        saved = save_training_checkpoint(
-            checkpoint_root=ckpt_root,
-            step=final_step,
-            model=model,
-            optimizer=optimizer,
-            scheduler=scheduler,
-            dataloader=train_loader,
-            extra_generators=extra_gens,
-            keep_last_n=sft_cfg.keep_last_n,
-        )
-        if is_main:
-            label = "preemption" if preempted_stop else "final"
-            print(f"Saved {label} resumable SFT checkpoint to {saved}")
+    if not nan_abort and final_step > start_step and last_saved_step != final_step:
+        try:
+            saved = save_training_checkpoint(
+                checkpoint_root=ckpt_root,
+                step=final_step,
+                model=model,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                dataloader=train_loader,
+                extra_generators=extra_gens,
+                keep_last_n=sft_cfg.keep_last_n,
+            )
+            if is_main:
+                label = "preemption" if preempted_stop else "final"
+                print(f"Saved {label} resumable SFT checkpoint to {saved}")
+        except NonFiniteCheckpointError as exc:
+            if is_main:
+                print(f"[SFT ALERT step {final_step:4d}] NONFINITE_CHECKPOINT_SKIPPED: {exc}")
 
-    if not preempted_stop:
+    if not preempted_stop and not nan_abort:
         tokenizer_meta = {
             "tokenizer_spec": tokenizer.spec,
             "vocab_size": tokenizer.vocab_size,

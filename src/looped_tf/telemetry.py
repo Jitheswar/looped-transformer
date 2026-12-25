@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from dataclasses import dataclass, field
 import json
 import logging
 import math
@@ -121,6 +122,177 @@ def check_contraction_health(
             warnings.append(msg)
 
     return warnings
+
+
+def sanitize_json_value(value: Any) -> Any:
+    """Recursively convert non-finite floats to strings so JSONL stays strict RFC 8259 JSON."""
+    if isinstance(value, float):
+        if math.isfinite(value):
+            return value
+        if math.isnan(value):
+            return "nan"
+        return "inf" if value > 0 else "-inf"
+    if isinstance(value, dict):
+        return {k: sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [sanitize_json_value(v) for v in value]
+    return value
+
+
+@dataclass
+class StepHealth:
+    """Decision returned by ``NonFiniteTracker.check_step``."""
+
+    skip: bool = False
+    fatal: bool = False
+    alerts: list[dict[str, Any]] = field(default_factory=list)
+
+
+class NonFiniteTracker:
+    """Guard training loops against NaN/Inf loss, non-finite gradients, and grad-norm spikes.
+
+    Designed for zero extra GPU sync when callers pass Python floats already materialized
+    (e.g., ``grad_norm`` returned by ``clip_grad_norm_``). Pass ``is_dist=True`` only when
+    checking a local per-rank value such as an unreduced loss so all ranks agree to skip.
+    """
+
+    def __init__(
+        self,
+        max_consecutive_nonfinite: int = 5,
+        grad_norm_spike_threshold: float | None = 100.0,
+        spike_ema_factor: float = 10.0,
+        spike_ema_decay: float = 0.98,
+        spike_min_warmup_steps: int = 20,
+    ) -> None:
+        if max_consecutive_nonfinite < 1:
+            raise ValueError("max_consecutive_nonfinite must be >= 1")
+        self.max_consecutive_nonfinite = int(max_consecutive_nonfinite)
+        self.grad_norm_spike_threshold = grad_norm_spike_threshold
+        self.spike_ema_factor = float(spike_ema_factor)
+        self.spike_ema_decay = float(spike_ema_decay)
+        self.spike_min_warmup_steps = int(spike_min_warmup_steps)
+
+        self.consecutive_nonfinite: int = 0
+        self.total_skipped_steps: int = 0
+        self.total_grad_spikes: int = 0
+        self._gnorm_ema: float | None = None
+        self._finite_gnorm_count: int = 0
+
+    def check_step(
+        self,
+        *,
+        step: int,
+        loss: float | None = None,
+        grad_norm: float | None = None,
+        is_dist: bool = False,
+        device: torch.device | str = "cpu",
+    ) -> StepHealth:
+        alerts: list[dict[str, Any]] = []
+        local_nonfinite = False
+
+        if loss is not None and not math.isfinite(loss):
+            local_nonfinite = True
+            msg = f"NONFINITE_LOSS: step={step} loss={loss}"
+            logger.warning(msg)
+            alerts.append(
+                {
+                    "kind": "NONFINITE_LOSS",
+                    "step": int(step),
+                    "message": msg,
+                    "value": sanitize_json_value(float(loss)),
+                }
+            )
+
+        if grad_norm is not None and not math.isfinite(grad_norm):
+            local_nonfinite = True
+            msg = f"NONFINITE_GRAD_NORM: step={step} grad_norm={grad_norm}"
+            logger.warning(msg)
+            alerts.append(
+                {
+                    "kind": "NONFINITE_GRAD_NORM",
+                    "step": int(step),
+                    "message": msg,
+                    "value": sanitize_json_value(float(grad_norm)),
+                }
+            )
+
+        skip = local_nonfinite
+        if is_dist and dist.is_available() and dist.is_initialized():
+            comm_dev = torch.device("cpu") if dist.get_backend() == "gloo" else torch.device(device)
+            flag_t = torch.tensor([1 if local_nonfinite else 0], dtype=torch.int32, device=comm_dev)
+            dist.all_reduce(flag_t, op=dist.ReduceOp.MAX)
+            skip = int(flag_t.item()) > 0
+            if skip and not local_nonfinite:
+                msg = f"NONFINITE_PEER_RANK: step={step} skipped due to non-finite value on peer rank"
+                logger.warning(msg)
+                alerts.append(
+                    {
+                        "kind": "NONFINITE_PEER_RANK",
+                        "step": int(step),
+                        "message": msg,
+                    }
+                )
+
+        if skip:
+            self.consecutive_nonfinite += 1
+            self.total_skipped_steps += 1
+            fatal = self.consecutive_nonfinite >= self.max_consecutive_nonfinite
+            if fatal:
+                msg = (
+                    f"NONFINITE_ABORT: {self.consecutive_nonfinite} consecutive non-finite steps "
+                    f"(limit={self.max_consecutive_nonfinite}) at step {step}"
+                )
+                logger.error(msg)
+                alerts.append(
+                    {
+                        "kind": "NONFINITE_ABORT",
+                        "step": int(step),
+                        "message": msg,
+                        "consecutive_nonfinite": self.consecutive_nonfinite,
+                    }
+                )
+            return StepHealth(skip=True, fatal=fatal, alerts=alerts)
+
+        self.consecutive_nonfinite = 0
+
+        if grad_norm is not None:
+            gn = float(grad_norm)
+            abs_spike = (
+                self.grad_norm_spike_threshold is not None
+                and gn > self.grad_norm_spike_threshold
+            )
+            rel_spike = (
+                self._gnorm_ema is not None
+                and self._finite_gnorm_count >= self.spike_min_warmup_steps
+                and self._gnorm_ema > 0.0
+                and gn > self.spike_ema_factor * self._gnorm_ema
+            )
+            if abs_spike or rel_spike:
+                self.total_grad_spikes += 1
+                ema_val = self._gnorm_ema
+                msg = (
+                    f"GRAD_NORM_SPIKE: step={step} grad_norm={gn:.4g}"
+                    + (f" (ema={ema_val:.4g})" if ema_val is not None else "")
+                )
+                logger.warning(msg)
+                alerts.append(
+                    {
+                        "kind": "GRAD_NORM_SPIKE",
+                        "step": int(step),
+                        "message": msg,
+                        "grad_norm": gn,
+                        "grad_norm_ema": ema_val,
+                    }
+                )
+            if self._gnorm_ema is None:
+                self._gnorm_ema = gn
+            else:
+                # Cap extreme spike influence so a single burst does not mask the next spike.
+                capped = min(gn, self.spike_ema_factor * self._gnorm_ema) if self._gnorm_ema > 0 else gn
+                self._gnorm_ema = self.spike_ema_decay * self._gnorm_ema + (1.0 - self.spike_ema_decay) * capped
+            self._finite_gnorm_count += 1
+
+        return StepHealth(skip=False, fatal=False, alerts=alerts)
 
 
 def _unwrap_model(model: nn.Module) -> PreludeCoreCodaLM:
@@ -273,11 +445,39 @@ class TelemetryLogger:
     def _emit(self, record: dict[str, Any]) -> None:
         if not self.is_main:
             return
+        try:
+            line = json.dumps(record, allow_nan=False)
+        except ValueError:
+            line = json.dumps(sanitize_json_value(record), allow_nan=False)
         if self._fp is not None:
-            self._fp.write(json.dumps(record) + "\n")
-            self._fp.flush()
+            try:
+                self._fp.write(line + "\n")
+                self._fp.flush()
+            except OSError as exc:
+                logger.error("Failed writing telemetry to %s: %s", self.metrics_path, exc)
         for hook in self.hooks:
             hook(record)
+
+    def log_alert(
+        self,
+        step: int,
+        kind: str,
+        message: str,
+        **details: Any,
+    ) -> dict[str, Any]:
+        """Emit a strict-JSON alert record and fsync immediately for crash post-mortems."""
+        record: dict[str, Any] = {
+            "type": "alert",
+            "step": int(step),
+            "kind": str(kind),
+            "message": str(message),
+            **sanitize_json_value(details),
+        }
+        self._emit(record)
+        self.flush()
+        if self.console and self.is_main:
+            print(f"[ALERT step {step:4d}] {kind}: {message}")
+        return record
 
     def log_train_step(
         self,
@@ -337,14 +537,19 @@ class TelemetryLogger:
 
     def flush(self) -> None:
         if self._fp is not None:
-            self._fp.flush()
-            os.fsync(self._fp.fileno())
+            try:
+                self._fp.flush()
+                os.fsync(self._fp.fileno())
+            except OSError as exc:
+                logger.error("Failed flushing telemetry to %s: %s", self.metrics_path, exc)
 
     def close(self) -> None:
         if self._fp is not None:
-            self.flush()
-            self._fp.close()
-            self._fp = None
+            try:
+                self.flush()
+            finally:
+                self._fp.close()
+                self._fp = None
 
     def __enter__(self) -> TelemetryLogger:
         return self

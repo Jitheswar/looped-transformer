@@ -1,6 +1,7 @@
 .venv/
 data/
 checkpoints/
+runs/
 __pycache__/
 *.egg-info/
 .pytest_cache/

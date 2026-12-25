@@ -35,8 +35,10 @@ from looped_tf import (
     load_yaml_config,
     save_training_checkpoint,
 )
-from looped_tf.optim import build_optimizer
+from looped_tf.checkpoint import NonFiniteCheckpointError
+from looped_tf.optim import build_optimizer, make_adamw_optimizer
 from looped_tf.sampling import sample_depth_distributed
+from looped_tf.telemetry import NonFiniteTracker
 from looped_tf.train_step import tbptt_forward_and_loss
 
 
@@ -82,7 +84,7 @@ def build_adamw_optimizer(
         {"params": decay_params, "weight_decay": train_cfg.weight_decay},
         {"params": no_decay_params, "weight_decay": 0.0},
     ]
-    return torch.optim.AdamW(
+    return make_adamw_optimizer(
         groups,
         lr=train_cfg.lr,
         betas=(train_cfg.beta1, train_cfg.beta2),
@@ -316,6 +318,8 @@ def run_training(
         )
 
     preempted_stop = False
+    nan_abort = False
+    nan_tracker = NonFiniteTracker(max_consecutive_nonfinite=5, grad_norm_spike_threshold=100.0)
     with (
         PreemptionSignalHandler() as preemption,
         TelemetryLogger(out_dir, is_main=is_main, hooks=telemetry_hooks, console=True) as telemetry,
@@ -331,10 +335,9 @@ def run_training(
             current_lr = float(optimizer.param_groups[0]["lr"])
             optimizer.zero_grad(set_to_none=True)
 
-            loss_val_acc = 0.0
-            loss_main_acc = 0.0
-            loss_aux_acc = 0.0
-            has_aux_any = False
+            loss_val_acc: torch.Tensor | None = None
+            loss_main_acc: torch.Tensor | None = None
+            loss_aux_acc: torch.Tensor | None = None
             last_r = 0
 
             for micro_idx in range(grad_accum):
@@ -374,11 +377,13 @@ def run_training(
                     bwd_loss = step_out.loss if grad_accum == 1 else (step_out.loss / grad_accum)
                     bwd_loss.backward()
 
-                loss_val_acc += float(step_out.loss.item())
-                loss_main_acc += float(step_out.loss_main.item())
+                d_loss = step_out.loss.detach()
+                d_main = step_out.loss_main.detach()
+                loss_val_acc = d_loss if loss_val_acc is None else (loss_val_acc + d_loss)
+                loss_main_acc = d_main if loss_main_acc is None else (loss_main_acc + d_main)
                 if step_out.loss_aux is not None:
-                    loss_aux_acc += float(step_out.loss_aux.item())
-                    has_aux_any = True
+                    d_aux = step_out.loss_aux.detach()
+                    loss_aux_acc = d_aux if loss_aux_acc is None else (loss_aux_acc + d_aux)
 
                 tokens_since_log += train_cfg.batch_size * train_cfg.seq_len * world_size
                 flops_since_log += estimate_tbptt_step_flops(
@@ -399,14 +404,26 @@ def run_training(
                 )
             grad_norm = float(grad_norm_t.item()) if torch.is_tensor(grad_norm_t) else float(grad_norm_t)
 
+            next_step = step + 1
+            health = nan_tracker.check_step(step=next_step, grad_norm=grad_norm)
+            for alert in health.alerts:
+                if is_main:
+                    telemetry.log_alert(
+                        step=alert["step"],
+                        kind=alert["kind"],
+                        message=alert["message"],
+                        **{k: v for k, v in alert.items() if k not in ("step", "kind", "message")},
+                    )
+            if health.skip:
+                optimizer.zero_grad(set_to_none=True)
+                if health.fatal:
+                    nan_abort = True
+                    break
+                continue
+
             optimizer.step()
             scheduler.step()
 
-            avg_loss = loss_val_acc / grad_accum
-            avg_loss_main = loss_main_acc / grad_accum
-            avg_loss_aux = (loss_aux_acc / grad_accum) if has_aux_any else None
-
-            next_step = step + 1
             final_step = next_step
             should_log = (
                 next_step % train_cfg.log_interval == 0
@@ -418,6 +435,13 @@ def run_training(
             if should_log or preempted_now:
                 if device.type == "cuda":
                     torch.cuda.synchronize(device)
+                avg_loss = float(loss_val_acc.item()) / grad_accum if loss_val_acc is not None else 0.0
+                avg_loss_main = (
+                    float(loss_main_acc.item()) / grad_accum if loss_main_acc is not None else 0.0
+                )
+                avg_loss_aux = (
+                    float(loss_aux_acc.item()) / grad_accum if loss_aux_acc is not None else None
+                )
                 elapsed = max(1e-6, time.perf_counter() - t_log)
                 tok_s = tokens_since_log / elapsed
                 achieved_tflops = (flops_since_log / elapsed) / 1.0e12
@@ -465,9 +489,35 @@ def run_training(
                 t_log = time.perf_counter()
 
             if train_cfg.checkpoint_interval > 0 and next_step % train_cfg.checkpoint_interval == 0:
+                try:
+                    saved_ckpt = save_training_checkpoint(
+                        checkpoint_root=ckpt_root,
+                        step=next_step,
+                        model=model,
+                        optimizer=optimizer,
+                        scheduler=scheduler,
+                        dataloader=train_loader,
+                        extra_generators=extra_gens,
+                        keep_last_n=train_cfg.keep_last_n,
+                    )
+                    if is_main:
+                        print(f"Saved resumable checkpoint to {saved_ckpt}")
+                    last_saved_step = next_step
+                except NonFiniteCheckpointError as exc:
+                    if is_main:
+                        telemetry.log_alert(
+                            step=next_step,
+                            kind="NONFINITE_CHECKPOINT_SKIPPED",
+                            message=str(exc),
+                        )
+                t_log = time.perf_counter()
+
+        # Always persist a final resumable checkpoint on clean exit/preemption (never overwrite on NaN abort).
+        if not nan_abort and final_step > start_step and last_saved_step != final_step:
+            try:
                 saved_ckpt = save_training_checkpoint(
                     checkpoint_root=ckpt_root,
-                    step=next_step,
+                    step=final_step,
                     model=model,
                     optimizer=optimizer,
                     scheduler=scheduler,
@@ -476,28 +526,18 @@ def run_training(
                     keep_last_n=train_cfg.keep_last_n,
                 )
                 if is_main:
-                    print(f"Saved resumable checkpoint to {saved_ckpt}")
-                last_saved_step = next_step
-                t_log = time.perf_counter()
+                    label = "preemption" if preempted_stop else "final"
+                    print(f"Saved {label} resumable checkpoint to {saved_ckpt}")
+            except NonFiniteCheckpointError as exc:
+                if is_main:
+                    telemetry.log_alert(
+                        step=final_step,
+                        kind="NONFINITE_CHECKPOINT_SKIPPED",
+                        message=str(exc),
+                    )
 
-    # Always persist a final resumable checkpoint so subsequent launches can auto-resume.
-    if final_step > start_step and last_saved_step != final_step:
-        saved_ckpt = save_training_checkpoint(
-            checkpoint_root=ckpt_root,
-            step=final_step,
-            model=model,
-            optimizer=optimizer,
-            scheduler=scheduler,
-            dataloader=train_loader,
-            extra_generators=extra_gens,
-            keep_last_n=train_cfg.keep_last_n,
-        )
-        if is_main:
-            label = "preemption" if preempted_stop else "final"
-            print(f"Saved {label} resumable checkpoint to {saved_ckpt}")
-
-    # Save inference checkpoint only on normal completion (skip slow full offload on preemption).
-    if not preempted_stop:
+    # Save inference checkpoint only on normal completion (skip slow full offload on preemption or NaN abort).
+    if not preempted_stop and not nan_abort:
         if strategy == "fsdp":
             assert isinstance(model, FSDP)
             full_cfg = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)

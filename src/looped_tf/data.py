@@ -15,6 +15,12 @@ _DTYPE_MAP = {
     "uint32": np.uint32,
 }
 
+_TORCH_SHARD_DTYPE_MAP: dict[str, torch.dtype] = {}
+if hasattr(torch, "uint16"):
+    _TORCH_SHARD_DTYPE_MAP["uint16"] = torch.uint16
+if hasattr(torch, "uint32"):
+    _TORCH_SHARD_DTYPE_MAP["uint32"] = torch.uint32
+
 
 def load_data_meta(data_dir: str | Path) -> dict[str, Any]:
     meta_path = Path(data_dir) / "meta.json"
@@ -133,26 +139,32 @@ class MemmapShardDataset:
 
         shard = self.shards[self.shard_idx]
         rank_base = self.token_offset + self.rank * self.local_tokens
-        buf = np.asarray(shard[rank_base : rank_base + self.local_tokens + 1], dtype=np.int64)
+        n_tok = self.local_tokens + 1
+        src = shard[rank_base : rank_base + n_tok]
         self.token_offset += self.global_stride
 
-        t_buf = torch.from_numpy(buf)
-        input_ids = t_buf[:-1].view(self.batch_size, self.seq_len)
-        targets = t_buf[1:].view(self.batch_size, self.seq_len)
+        dev = torch.device(device) if device is not None else None
+        is_cuda_target = dev is not None and dev.type == "cuda"
+        use_pin = self.pin_memory and torch.cuda.is_available() and (dev is None or is_cuda_target)
 
-        if self.pin_memory and torch.cuda.is_available():
-            # Pin once in contiguous memory before optional non-blocking H2D copy.
-            t_buf = t_buf.pin_memory()
-            input_ids = t_buf[:-1].view(self.batch_size, self.seq_len)
-            targets = t_buf[1:].view(self.batch_size, self.seq_len)
+        if is_cuda_target and self.dtype_name in _TORCH_SHARD_DTYPE_MAP:
+            # Copy raw uint16/uint32 directly into a single pinned host buffer, perform one
+            # async H2D DMA transfer (4x smaller than int64, 8x smaller than two overlapped slices),
+            # then widen losslessly to int64 on the GPU.
+            t_host = torch.empty(n_tok, dtype=_TORCH_SHARD_DTYPE_MAP[self.dtype_name], pin_memory=use_pin)
+            np.copyto(t_host.numpy(), src)
+            t_gpu = t_host.to(device=dev, non_blocking=use_pin).to(torch.long)
+            return t_gpu[:-1].view(self.batch_size, self.seq_len), t_gpu[1:].view(self.batch_size, self.seq_len)
 
-        if device is not None:
-            dev = torch.device(device)
-            non_blocking = dev.type == "cuda" and input_ids.is_pinned()
-            input_ids = input_ids.to(device=dev, dtype=torch.long, non_blocking=non_blocking)
-            targets = targets.to(device=dev, dtype=torch.long, non_blocking=non_blocking)
+        # Allocate once (pinned when applicable) and widen directly into the destination buffer
+        # to avoid the intermediate pageable copy + second .pin_memory() copy.
+        t_buf = torch.empty(n_tok, dtype=torch.long, pin_memory=use_pin)
+        np.copyto(t_buf.numpy(), src)
 
-        return input_ids, targets
+        if dev is not None:
+            t_buf = t_buf.to(device=dev, dtype=torch.long, non_blocking=(is_cuda_target and use_pin))
+
+        return t_buf[:-1].view(self.batch_size, self.seq_len), t_buf[1:].view(self.batch_size, self.seq_len)
 
     def __iter__(self) -> Iterator[tuple[Tensor, Tensor]]:
         return self

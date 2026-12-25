@@ -42,7 +42,7 @@ train:
   beta1: 0.9
   beta2: 0.95
   optimizer: "muon"
-  warmup_steps: 2000
+  warmup_steps: 200
   total_steps: 5053
   data_dir: "data/pilot_mix_shards"
   tokenizer: "hf:tokenizers/looped_50k/tokenizer.json"

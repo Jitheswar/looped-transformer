@@ -56,9 +56,13 @@ def _build_main_causal_mask(
     k_len: int,
     is_ragged: bool,
     device: torch.device,
+    k_idx: Tensor | None = None,
 ) -> Tensor | None:
     """Build boolean mask `[B_or_1, 1, q_len, k_len]` where True means attend."""
-    k_idx = torch.arange(k_len, device=device, dtype=torch.long)
+    if k_idx is None:
+        k_idx = torch.arange(k_len, device=device, dtype=torch.long)
+    elif k_idx.shape[0] != k_len:
+        k_idx = k_idx[:k_len]
     if is_ragged:
         # q_pos: [B, q_len] -> mask: [B, 1, q_len, k_len]
         return (k_idx.view(1, 1, 1, k_len) <= q_pos.unsqueeze(1).unsqueeze(-1))
@@ -73,6 +77,24 @@ def _build_main_causal_mask(
 
 class BaseLoopedKVCache(ABC):
     """Abstract interface for depth-aware KV caches used by GQAAttention."""
+
+    needs_commit: bool = False
+
+    def set_step_hint(
+        self,
+        *,
+        position_ids: Tensor | None = None,
+        slot_indices: Tensor | None = None,
+        max_pos: int | None = None,
+        pos_val: int | None = None,
+        slot_val: int | None = None,
+        is_uniform_end: bool = False,
+        is_contiguous_slots: bool = False,
+    ) -> None:
+        """Optional per-step metadata hint to avoid redundant syncs/masks across layers."""
+
+    def clear_step_hint(self) -> None:
+        """Clear any active per-step hint."""
 
     @property
     @abstractmethod
@@ -134,6 +156,47 @@ class RecycledFinalStateCache(BaseLoopedKVCache):
         shape = (num_layers, batch_size, self.n_kv_heads, self.max_seq_len, self.head_dim)
         self.k_cache = torch.zeros(shape, device=self.device, dtype=self.dtype)
         self.v_cache = torch.zeros(shape, device=self.device, dtype=self.dtype)
+        self._arange = torch.arange(self.max_seq_len, device=self.device, dtype=torch.long)
+        self._hint: tuple[
+            Tensor | None, Tensor | None, int | None, int | None, int | None, bool, bool
+        ] | None = None
+        self._cached_mask: Tensor | None = None
+        self._cached_mask_key: tuple[Tensor | None, int] | None = None
+
+    def _get_arange(self, length: int, device: torch.device) -> Tensor:
+        if self._arange.device != device or self._arange.shape[0] < length:
+            new_len = max(length, self.max_seq_len)
+            self._arange = torch.arange(new_len, device=device, dtype=torch.long)
+        return self._arange[:length]
+
+    def set_step_hint(
+        self,
+        *,
+        position_ids: Tensor | None = None,
+        slot_indices: Tensor | None = None,
+        max_pos: int | None = None,
+        pos_val: int | None = None,
+        slot_val: int | None = None,
+        is_uniform_end: bool = False,
+        is_contiguous_slots: bool = False,
+    ) -> None:
+        if self._cached_mask_key is not None and self._cached_mask_key != (position_ids, max_pos or -1):
+            self._cached_mask = None
+            self._cached_mask_key = None
+        self._hint = (
+            position_ids,
+            slot_indices,
+            max_pos,
+            pos_val,
+            slot_val,
+            is_uniform_end,
+            is_contiguous_slots,
+        )
+
+    def clear_step_hint(self) -> None:
+        self._hint = None
+        self._cached_mask = None
+        self._cached_mask_key = None
 
     @property
     def num_cached_layers(self) -> int:
@@ -148,6 +211,7 @@ class RecycledFinalStateCache(BaseLoopedKVCache):
     def reset(self) -> None:
         self.k_cache.zero_()
         self.v_cache.zero_()
+        self.clear_step_hint()
 
     def update(
         self,
@@ -161,20 +225,90 @@ class RecycledFinalStateCache(BaseLoopedKVCache):
     ) -> tuple[Tensor, Tensor, Tensor | None]:
         del step_idx, is_core  # Always overwrites the layer slot in place.
         bsz, _, q_len, _ = k.shape
+
+        hint = self._hint
+        use_hint = (
+            hint is not None
+            and hint[0] is position_ids
+            and hint[1] is slot_indices
+        )
+
+        # Single-token decode fast path: zero-copy slice write/view, mask=None (all keys <= pos_i).
+        if bsz == 1 and q_len == 1:
+            if use_hint and hint is not None and hint[3] is not None:
+                pos_i = hint[3]
+                slot_i = (
+                    hint[4]
+                    if hint[4] is not None
+                    else (0 if (slot_indices is None or self.max_batch_size == 1) else int(slot_indices.item()))
+                )
+            else:
+                if position_ids is None:
+                    pos_i = 0
+                elif position_ids.numel() == 1:
+                    pos_i = int(position_ids.item())
+                else:
+                    raise ValueError(
+                        f"position_ids shape {tuple(position_ids.shape)} invalid for bsz=1, q_len=1"
+                    )
+                if slot_indices is None:
+                    slot_i = 0
+                elif slot_indices.ndim == 1 and slot_indices.shape[0] == 1:
+                    slot_i = int(slot_indices.item())
+                else:
+                    raise ValueError(
+                        f"slot_indices must be 1D of length 1, got {tuple(slot_indices.shape)}"
+                    )
+            end_pos = pos_i + 1
+            self.k_cache[layer_idx, slot_i, :, pos_i, :] = k[0, :, 0, :]
+            self.v_cache[layer_idx, slot_i, :, pos_i, :] = v[0, :, 0, :]
+            k_view = self.k_cache[layer_idx, slot_i : slot_i + 1, :, :end_pos, :]
+            v_view = self.v_cache[layer_idx, slot_i : slot_i + 1, :, :end_pos, :]
+            return k_view, v_view, None
+
         pos, is_ragged = _normalize_positions(position_ids, bsz, q_len, k.device)
         slots = _resolve_slots(slot_indices, bsz, self.max_batch_size, k.device)
 
         if is_ragged:
-            # Vectorized scatter for ragged per-slot positions (e.g. CDB).
-            row_idx = slots.unsqueeze(1).expand(bsz, q_len)
-            k_src = k.permute(0, 2, 1, 3)  # [B, T, H, D]
-            v_src = v.permute(0, 2, 1, 3)
-            self.k_cache[layer_idx].permute(0, 2, 1, 3)[row_idx, pos] = k_src
-            self.v_cache[layer_idx].permute(0, 2, 1, 3)[row_idx, pos] = v_src
-            max_pos = int(pos.max().item()) + 1
-            k_view = self.k_cache[layer_idx, slots, :, :max_pos, :]
-            v_view = self.v_cache[layer_idx, slots, :, :max_pos, :]
-            mask = _build_main_causal_mask(pos, max_pos, is_ragged=True, device=k.device)
+            hint_max_pos = hint[2] if (use_hint and hint is not None) else None
+            is_uniform_end = hint[5] if (use_hint and hint is not None) else False
+            is_contig = hint[6] if (use_hint and hint is not None) else False
+
+            if q_len == 1:
+                pos_1d = pos.squeeze(1)
+                self.k_cache[layer_idx].permute(0, 2, 1, 3)[slots, pos_1d] = k.squeeze(2)
+                self.v_cache[layer_idx].permute(0, 2, 1, 3)[slots, pos_1d] = v.squeeze(2)
+            else:
+                # Vectorized scatter for ragged per-slot positions (e.g. CDB).
+                row_idx = slots.unsqueeze(1).expand(bsz, q_len)
+                k_src = k.permute(0, 2, 1, 3)  # [B, T, H, D]
+                v_src = v.permute(0, 2, 1, 3)
+                self.k_cache[layer_idx].permute(0, 2, 1, 3)[row_idx, pos] = k_src
+                self.v_cache[layer_idx].permute(0, 2, 1, 3)[row_idx, pos] = v_src
+
+            max_pos = hint_max_pos if hint_max_pos is not None else (int(pos.max().item()) + 1)
+            if is_contig:
+                k_view = self.k_cache[layer_idx, :bsz, :, :max_pos, :]
+                v_view = self.v_cache[layer_idx, :bsz, :, :max_pos, :]
+            else:
+                k_view = self.k_cache[layer_idx, slots, :, :max_pos, :]
+                v_view = self.v_cache[layer_idx, slots, :, :max_pos, :]
+
+            if q_len == 1 and is_uniform_end:
+                return k_view, v_view, None
+            if use_hint and self._cached_mask_key == (position_ids, max_pos):
+                return k_view, v_view, self._cached_mask
+
+            mask = _build_main_causal_mask(
+                pos,
+                max_pos,
+                is_ragged=True,
+                device=k.device,
+                k_idx=self._get_arange(max_pos, k.device),
+            )
+            if use_hint:
+                self._cached_mask = mask
+                self._cached_mask_key = (position_ids, max_pos)
             return k_view, v_view, mask
 
         # Uniform positions across the batch.
@@ -193,7 +327,13 @@ class RecycledFinalStateCache(BaseLoopedKVCache):
             k_view = self.k_cache[layer_idx, slots, :, :max_pos, :]
             v_view = self.v_cache[layer_idx, slots, :, :max_pos, :]
 
-        mask = _build_main_causal_mask(pos, max_pos, is_ragged=False, device=k.device)
+        mask = _build_main_causal_mask(
+            pos,
+            max_pos,
+            is_ragged=False,
+            device=k.device,
+            k_idx=self._get_arange(max_pos, k.device),
+        )
         return k_view, v_view, mask
 
 
@@ -203,6 +343,8 @@ class CopyOnExitCache(BaseLoopedKVCache):
     Persistent main cache footprint equals ``L_prelude + L_core + L_coda``, independent of `r`.
     In-flight Core (and Coda) iterations write to a reusable scratch buffer until `commit_exit`.
     """
+
+    needs_commit: bool = True
 
     def __init__(
         self,
@@ -240,6 +382,13 @@ class CopyOnExitCache(BaseLoopedKVCache):
         self._last_scratch_len = torch.zeros(
             (self.num_scratch_layers, batch_size), device=self.device, dtype=torch.long
         )
+        self._arange = torch.arange(self.max_seq_len, device=self.device, dtype=torch.long)
+
+    def _get_arange(self, length: int, device: torch.device) -> Tensor:
+        if self._arange.device != device or self._arange.shape[0] < length:
+            new_len = max(length, self.max_seq_len)
+            self._arange = torch.arange(new_len, device=device, dtype=torch.long)
+        return self._arange[:length]
 
     @property
     def num_cached_layers(self) -> int:
@@ -289,7 +438,13 @@ class CopyOnExitCache(BaseLoopedKVCache):
                 max_pos = int(pos.max().item()) + 1
                 k_view = self.k_cache[layer_idx, slots, :, :max_pos, :]
                 v_view = self.v_cache[layer_idx, slots, :, :max_pos, :]
-                mask = _build_main_causal_mask(pos, max_pos, is_ragged=True, device=k.device)
+                mask = _build_main_causal_mask(
+                    pos,
+                    max_pos,
+                    is_ragged=True,
+                    device=k.device,
+                    k_idx=self._get_arange(max_pos, k.device),
+                )
                 return k_view, v_view, mask
 
             row_idx = slots.unsqueeze(1).expand(bsz, q_len)
@@ -299,7 +454,13 @@ class CopyOnExitCache(BaseLoopedKVCache):
             max_pos = int(pos.max().item()) + 1
             k_view = self.k_cache[layer_idx, slots, :, :max_pos, :]
             v_view = self.v_cache[layer_idx, slots, :, :max_pos, :]
-            mask = _build_main_causal_mask(pos, max_pos, is_ragged=False, device=k.device)
+            mask = _build_main_causal_mask(
+                pos,
+                max_pos,
+                is_ragged=False,
+                device=k.device,
+                k_idx=self._get_arange(max_pos, k.device),
+            )
             return k_view, v_view, mask
 
         # Core & Coda write to reusable scratch buffer; main cache is untouched until commit_exit.
@@ -333,10 +494,10 @@ class CopyOnExitCache(BaseLoopedKVCache):
             k_all = torch.cat([k_pre, k], dim=2)
             v_all = torch.cat([v_pre, v], dim=2)
 
-            p_idx = torch.arange(prefix_len, device=k.device, dtype=torch.long)
+            p_idx = self._get_arange(prefix_len, k.device)
             # Each query sees main positions strictly before its own position.
             pre_mask = p_idx.view(1, 1, 1, prefix_len) < pos.unsqueeze(1).unsqueeze(-1)
-            q_idx = torch.arange(q_len, device=k.device, dtype=torch.long)
+            q_idx = self._get_arange(q_len, k.device)
             scr_mask = (q_idx.view(1, 1, 1, q_len) <= q_idx.view(1, 1, q_len, 1)).expand(
                 bsz, 1, q_len, q_len
             )
@@ -425,6 +586,13 @@ class ExactDepthCache(BaseLoopedKVCache):
         shape = (total_slots, batch_size, self.n_kv_heads, self.max_seq_len, self.head_dim)
         self.k_cache = torch.zeros(shape, device=self.device, dtype=self.dtype)
         self.v_cache = torch.zeros(shape, device=self.device, dtype=self.dtype)
+        self._arange = torch.arange(self.max_seq_len, device=self.device, dtype=torch.long)
+
+    def _get_arange(self, length: int, device: torch.device) -> Tensor:
+        if self._arange.device != device or self._arange.shape[0] < length:
+            new_len = max(length, self.max_seq_len)
+            self._arange = torch.arange(new_len, device=device, dtype=torch.long)
+        return self._arange[:length]
 
     @property
     def num_cached_layers(self) -> int:
@@ -473,7 +641,13 @@ class ExactDepthCache(BaseLoopedKVCache):
             max_pos = int(pos.max().item()) + 1
             k_view = self.k_cache[buf_idx, slots, :, :max_pos, :]
             v_view = self.v_cache[buf_idx, slots, :, :max_pos, :]
-            mask = _build_main_causal_mask(pos, max_pos, is_ragged=True, device=k.device)
+            mask = _build_main_causal_mask(
+                pos,
+                max_pos,
+                is_ragged=True,
+                device=k.device,
+                k_idx=self._get_arange(max_pos, k.device),
+            )
             return k_view, v_view, mask
 
         row_idx = slots.unsqueeze(1).expand(bsz, q_len)
@@ -483,7 +657,13 @@ class ExactDepthCache(BaseLoopedKVCache):
         max_pos = int(pos.max().item()) + 1
         k_view = self.k_cache[buf_idx, slots, :, :max_pos, :]
         v_view = self.v_cache[buf_idx, slots, :, :max_pos, :]
-        mask = _build_main_causal_mask(pos, max_pos, is_ragged=False, device=k.device)
+        mask = _build_main_causal_mask(
+            pos,
+            max_pos,
+            is_ragged=False,
+            device=k.device,
+            k_idx=self._get_arange(max_pos, k.device),
+        )
         return k_view, v_view, mask
 
 

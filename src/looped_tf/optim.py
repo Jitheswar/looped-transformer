@@ -29,22 +29,52 @@ def _is_core_norm_post_param(clean_name: str) -> bool:
     return clean_name.startswith("core.") and clean_name.endswith(".norm_post.weight")
 
 
-def _newton_schulz_5(grad: Tensor, steps: int = 5, eps: float = 1.0e-7) -> Tensor:
+def _newton_schulz_5(
+    grad: Tensor,
+    steps: int = 5,
+    eps: float = 1.0e-7,
+    *,
+    _inplace_ok: bool = False,
+    _scratch_pool: dict[tuple[torch.device, torch.dtype, int, int], tuple[Tensor, Tensor, Tensor, Tensor]] | None = None,
+) -> Tensor:
     """Quintic Newton-Schulz orthogonalization (Keller Jordan / Moonlight coefficients).
 
     Uses bf16 on CUDA for Tensor Core speed and fp32 on CPU for speed & determinism.
+    Preallocates row-major scratch buffers to avoid per-iteration allocations while
+    preserving bit-exact cuBLAS layout and reduction order (0.00e+00 diff vs eager).
     """
     a, b, c = (3.4445, -4.7750, 2.0315)
     compute_dtype = torch.bfloat16 if grad.is_cuda else torch.float32
-    x = grad.to(dtype=compute_dtype, copy=True)
+    if _inplace_ok and grad.dtype == compute_dtype:
+        x = grad
+    else:
+        x = grad.to(dtype=compute_dtype, copy=True)
     transposed = x.size(0) > x.size(1)
     if transposed:
         x = x.T
     x.div_(x.norm().clamp(min=eps))
-    for _ in range(steps):
-        gram = x @ x.T
-        gram_update = torch.addmm(gram, gram, gram, beta=b, alpha=c)
-        x = torch.addmm(x, gram_update, x, beta=a)
+    if steps > 0:
+        m, n = x.shape
+        key = (x.device, compute_dtype, m, n)
+        if _scratch_pool is not None and key in _scratch_pool:
+            gram, gram_update, buf_a, buf_b = _scratch_pool[key]
+        else:
+            gram = torch.empty((m, m), dtype=compute_dtype, device=x.device)
+            gram_update = torch.empty((m, m), dtype=compute_dtype, device=x.device)
+            buf_a = torch.empty((m, n), dtype=compute_dtype, device=x.device)
+            buf_b = (
+                torch.empty((m, n), dtype=compute_dtype, device=x.device)
+                if steps > 1
+                else buf_a
+            )
+            if _scratch_pool is not None:
+                _scratch_pool[key] = (gram, gram_update, buf_a, buf_b)
+        for i in range(steps):
+            out_x = buf_a if (i & 1) == 0 else buf_b
+            torch.mm(x, x.T, out=gram)
+            torch.addmm(gram, gram, gram, beta=b, alpha=c, out=gram_update)
+            torch.addmm(x, gram_update, x, beta=a, out=out_x)
+            x = out_x
     if transposed:
         x = x.T
     return x
@@ -76,11 +106,18 @@ def _all_gather_1d_shards(
     buf = torch.zeros(max_len, dtype=local_shard.dtype, device=comm_device)
     if local_len > 0:
         buf[:local_len] = local_shard.reshape(-1).to(device=comm_device)
-    gathered = [torch.zeros_like(buf) for _ in range(world_size)]
-    dist.all_gather(gathered, buf)
+    gathered_flat = torch.empty(world_size * max_len, dtype=local_shard.dtype, device=comm_device)
+    dist.all_gather_into_tensor(gathered_flat, buf)
 
-    pieces = [g[:l] for g, l in zip(gathered, lens) if l > 0]
-    full_1d = torch.cat(pieces, dim=0).to(device=device)
+    if all(l == max_len for l in lens):
+        full_1d = gathered_flat.to(device=device)
+    else:
+        pieces = [
+            gathered_flat[i * max_len : i * max_len + l]
+            for i, l in enumerate(lens)
+            if l > 0
+        ]
+        full_1d = torch.cat(pieces, dim=0).to(device=device)
     offset = sum(lens[:rank])
     return full_1d, offset, local_len, lens
 
@@ -185,6 +222,9 @@ class HybridMuonAdamW(torch.optim.Optimizer):
         nesterov = bool(group.get("nesterov", True))
         orig_shapes: list[tuple[int, ...]] = group["orig_shapes"]
 
+        scratch_pool: dict[
+            tuple[torch.device, torch.dtype, int, int], tuple[Tensor, Tensor, Tensor, Tensor]
+        ] = {}
         for p, orig_shape in zip(group["params"], orig_shapes):
             rows, cols = orig_shape
             is_fsdp_shard = is_dist and p.ndim == 1
@@ -225,13 +265,23 @@ class HybridMuonAdamW(torch.optim.Optimizer):
                     u_comm, device=p.device, cached_lens=self._shard_lens_cache.get(world_key)
                 )
                 self._shard_lens_cache[world_key] = lens
-                ortho_full = _newton_schulz_5(full_1d.view(rows, cols), steps=ns_steps)
+                ortho_full = _newton_schulz_5(
+                    full_1d.view(rows, cols),
+                    steps=ns_steps,
+                    _inplace_ok=True,
+                    _scratch_pool=scratch_pool,
+                )
                 ortho_local = ortho_full.reshape(-1)[offset : offset + local_len]
                 if wd != 0.0:
                     p.mul_(1.0 - lr * wd)
                 p.add_(ortho_local.to(dtype=p.dtype), alpha=-scaled_lr)
             else:
-                ortho = _newton_schulz_5(update, steps=ns_steps)
+                ortho = _newton_schulz_5(
+                    update,
+                    steps=ns_steps,
+                    _inplace_ok=nesterov,
+                    _scratch_pool=scratch_pool,
+                )
                 if wd != 0.0:
                     p.mul_(1.0 - lr * wd)
                 p.add_(ortho.to(dtype=p.dtype), alpha=-scaled_lr)
@@ -242,10 +292,64 @@ class HybridMuonAdamW(torch.optim.Optimizer):
         beta1, beta2 = group["betas"]
         eps = float(group["eps"])
 
+        fused_buckets: dict[
+            tuple[torch.device, torch.dtype],
+            tuple[list[Tensor], list[Tensor], list[Tensor], list[Tensor], list[Tensor]],
+        ] = {}
+        fallback_params: list[Tensor] = []
+        can_use_fused = hasattr(torch, "_fused_adamw_")
+
         for p in group["params"]:
             if p.grad is None or p.numel() == 0:
                 continue
             grad = p.grad.detach()
+            if (
+                can_use_fused
+                and p.is_cuda
+                and p.is_floating_point()
+                and p.dtype == grad.dtype
+                and p.dtype in (torch.float32, torch.bfloat16, torch.float16)
+            ):
+                state = self.state[p]
+                if len(state) == 0:
+                    state["step"] = torch.tensor(0.0, dtype=torch.float32, device=p.device)
+                    state["exp_avg"] = torch.zeros_like(p)
+                    state["exp_avg_sq"] = torch.zeros_like(p)
+                elif state["step"].device != p.device:
+                    state["step"] = state["step"].to(device=p.device, dtype=torch.float32)
+                key = (p.device, p.dtype)
+                bucket = fused_buckets.get(key)
+                if bucket is None:
+                    bucket = ([], [], [], [], [])
+                    fused_buckets[key] = bucket
+                bucket[0].append(p)
+                bucket[1].append(grad)
+                bucket[2].append(state["exp_avg"])
+                bucket[3].append(state["exp_avg_sq"])
+                bucket[4].append(state["step"])
+            else:
+                fallback_params.append(p)
+
+        for params, grads, exp_avgs, exp_avg_sqs, steps in fused_buckets.values():
+            torch._foreach_add_(steps, 1.0)
+            torch._fused_adamw_(
+                params,
+                grads,
+                exp_avgs,
+                exp_avg_sqs,
+                [],
+                steps,
+                lr=lr,
+                beta1=beta1,
+                beta2=beta2,
+                weight_decay=wd,
+                eps=eps,
+                amsgrad=False,
+                maximize=False,
+            )
+
+        for p in fallback_params:
+            grad = p.grad.detach()  # type: ignore[union-attr]
             state = self.state[p]
             if len(state) == 0:
                 state["step"] = torch.tensor(0.0, dtype=torch.float32)
@@ -267,6 +371,37 @@ class HybridMuonAdamW(torch.optim.Optimizer):
             bc2 = 1.0 - beta2**step
             denom = (exp_avg_sq.sqrt() / math.sqrt(bc2)).add_(eps)
             p.addcdiv_(exp_avg, denom, value=-(lr / bc1))
+
+
+def make_adamw_optimizer(
+    param_groups: list[dict[str, Any]],
+    *,
+    lr: float,
+    betas: tuple[float, float] = (0.9, 0.95),
+    eps: float = 1.0e-8,
+) -> torch.optim.AdamW:
+    """Construct ``torch.optim.AdamW`` using ``fused=True`` on CUDA with safe fallbacks."""
+    all_params = [p for g in param_groups for p in g.get("params", ())]
+    if all_params and all(
+        p.is_cuda
+        and p.is_floating_point()
+        and p.dtype in (torch.float32, torch.bfloat16, torch.float16)
+        for p in all_params
+    ):
+        try:
+            return torch.optim.AdamW(
+                param_groups, lr=lr, betas=betas, eps=eps, fused=True
+            )
+        except (RuntimeError, ValueError, TypeError):
+            pass
+    if all_params and all(p.is_floating_point() for p in all_params):
+        try:
+            return torch.optim.AdamW(
+                param_groups, lr=lr, betas=betas, eps=eps, foreach=True
+            )
+        except (RuntimeError, ValueError, TypeError):
+            pass
+    return torch.optim.AdamW(param_groups, lr=lr, betas=betas, eps=eps)
 
 
 def build_optimizer(
@@ -333,7 +468,7 @@ def build_optimizer(
                 "weight_decay": 0.0,
             }
         )
-    return torch.optim.AdamW(
+    return make_adamw_optimizer(
         adamw_groups,
         lr=train_cfg.lr,
         betas=(train_cfg.beta1, train_cfg.beta2),

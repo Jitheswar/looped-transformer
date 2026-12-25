@@ -11,6 +11,8 @@ Uses the repository's reserved special tokens:
 
 from __future__ import annotations
 
+import itertools
+import weakref
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 from .tokenizer import LoopedTokenizer
@@ -25,6 +27,34 @@ THINK_START_TOKEN: str = "<|think|>"
 THINK_END_TOKEN: str = "<|/think|>"
 
 VALID_ROLES: frozenset[str] = frozenset({"system", "user", "assistant"})
+
+# Per-tokenizer cache of constant ChatML boundary token IDs (weak-keyed to prevent leaks).
+_BOUNDARY_CACHE: weakref.WeakKeyDictionary[
+    Any, tuple[tuple[int, ...], tuple[int, ...], dict[str, tuple[int, ...]]]
+] = weakref.WeakKeyDictionary()
+
+
+def _get_boundary_tokens(
+    tokenizer: LoopedTokenizer,
+) -> tuple[tuple[int, ...], tuple[int, ...], dict[str, tuple[int, ...]]]:
+    try:
+        cached = _BOUNDARY_CACHE.get(tokenizer)
+    except TypeError:
+        cached = None
+    if cached is not None:
+        return cached
+    end_ids = tuple(tokenizer.encode(IM_END_TOKEN))
+    nl_ids = tuple(tokenizer.encode("\n"))
+    header_ids = {
+        role: tuple(tokenizer.encode(f"{IM_START_TOKEN}{role}\n"))
+        for role in ("system", "user", "assistant")
+    }
+    entry = (end_ids, nl_ids, header_ids)
+    try:
+        _BOUNDARY_CACHE[tokenizer] = entry
+    except TypeError:
+        pass
+    return entry
 
 
 def _validate_role(role: Any) -> str:
@@ -84,12 +114,14 @@ def encode_chat_tokens(
     """
     tokens: list[int] = []
     mask: list[bool] = []
-    end_ids = tokenizer.encode(IM_END_TOKEN)
-    nl_ids = tokenizer.encode("\n")
+    end_ids, nl_ids, header_map = _get_boundary_tokens(tokenizer)
+    end_false = [False] * len(end_ids)
+    end_true = [True] * len(end_ids)
+    nl_false = [False] * len(nl_ids)
 
     for message in messages:
         role, body = _message_body(message)
-        header_ids = tokenizer.encode(f"{IM_START_TOKEN}{role}\n")
+        header_ids = header_map[role]
         body_ids = tokenizer.encode(body) if body else []
 
         tokens.extend(header_ids)
@@ -99,17 +131,76 @@ def encode_chat_tokens(
             tokens.extend(body_ids)
             mask.extend([True] * len(body_ids))
             tokens.extend(end_ids)
-            mask.extend([True] * len(end_ids))
+            mask.extend(end_true)
         else:
             tokens.extend(body_ids)
             mask.extend([False] * len(body_ids))
             tokens.extend(end_ids)
-            mask.extend([False] * len(end_ids))
+            mask.extend(end_false)
 
         tokens.extend(nl_ids)
-        mask.extend([False] * len(nl_ids))
+        mask.extend(nl_false)
 
     return tokens, mask
+
+
+def _encode_chat_tokens_batch(
+    conversations: Sequence[Sequence[Mapping[str, Any]]],
+    tokenizer: LoopedTokenizer,
+) -> list[tuple[list[int], list[bool]]]:
+    """Encode a batch of conversations using native ``encode_batch`` when available."""
+    end_ids, nl_ids, header_map = _get_boundary_tokens(tokenizer)
+    end_false = [False] * len(end_ids)
+    end_true = [True] * len(end_ids)
+    nl_false = [False] * len(nl_ids)
+
+    all_bodies: list[str] = []
+    parsed_convs: list[list[tuple[str, int]]] = []
+    for messages in conversations:
+        items: list[tuple[str, int]] = []
+        for message in messages:
+            role, body = _message_body(message)
+            if body:
+                items.append((role, len(all_bodies)))
+                all_bodies.append(body)
+            else:
+                items.append((role, -1))
+        parsed_convs.append(items)
+
+    if all_bodies:
+        batch_fn = getattr(tokenizer, "encode_batch", None)
+        if batch_fn is not None:
+            encoded_bodies = batch_fn(all_bodies)
+        else:
+            encoded_bodies = [tokenizer.encode(b) for b in all_bodies]
+    else:
+        encoded_bodies = []
+
+    results: list[tuple[list[int], list[bool]]] = []
+    for items in parsed_convs:
+        tokens: list[int] = []
+        mask: list[bool] = []
+        for role, body_idx in items:
+            header_ids = header_map[role]
+            body_ids = encoded_bodies[body_idx] if body_idx >= 0 else ()
+            tokens.extend(header_ids)
+            mask.extend([False] * len(header_ids))
+            if role == "assistant":
+                if body_ids:
+                    tokens.extend(body_ids)
+                    mask.extend([True] * len(body_ids))
+                tokens.extend(end_ids)
+                mask.extend(end_true)
+            else:
+                if body_ids:
+                    tokens.extend(body_ids)
+                    mask.extend([False] * len(body_ids))
+                tokens.extend(end_ids)
+                mask.extend(end_false)
+            tokens.extend(nl_ids)
+            mask.extend(nl_false)
+        results.append((tokens, mask))
+    return results
 
 
 def encode_chat_prompt(
@@ -183,6 +274,7 @@ def pack_chat_examples(
     seq_len: int,
     drop_last: bool = False,
     skip_empty_loss: bool = True,
+    encode_chunk_size: int = 64,
 ) -> Iterator[tuple[list[int], list[int]]]:
     """Pack multiple conversations into fixed-length ``seq_len`` chunks separated by ``<|endoftext|>``.
 
@@ -192,41 +284,56 @@ def pack_chat_examples(
     """
     if seq_len < 1:
         raise ValueError(f"seq_len must be >= 1, got {seq_len}")
+    if encode_chunk_size < 1:
+        raise ValueError(f"encode_chunk_size must be >= 1, got {encode_chunk_size}")
 
     tok_buf: list[int] = []
     mask_buf: list[bool] = []
+    pos = 0
     eos_id = tokenizer.eos_id
     pad_id = tokenizer.pad_id
     window = seq_len + 1
+    compact_threshold = max(4096, window * 2)
+    conv_iter = iter(conversations)
 
-    for messages in conversations:
-        conv_tokens, conv_mask = encode_chat_tokens(messages, tokenizer)
-        if not conv_tokens:
-            continue
-        tok_buf.extend(conv_tokens)
-        mask_buf.extend(conv_mask)
-        tok_buf.append(eos_id)
-        mask_buf.append(False)
+    while True:
+        # Drain any full packed windows already buffered before pulling more conversations.
+        while len(tok_buf) - pos >= window:
+            start = pos
+            mid = start + seq_len
+            end = start + window
+            pos = mid
 
-        while len(tok_buf) >= window:
-            chunk_t = tok_buf[:window]
-            chunk_m = mask_buf[:window]
-            del tok_buf[:seq_len]
-            del mask_buf[:seq_len]
-
-            input_ids = chunk_t[:-1]
-            labels = [
-                chunk_t[i + 1] if chunk_m[i + 1] else IGNORE_INDEX
-                for i in range(seq_len)
-            ]
-            if skip_empty_loss and all(lbl == IGNORE_INDEX for lbl in labels):
+            if skip_empty_loss and not any(mask_buf[start + 1 : end]):
                 continue
+            input_ids = tok_buf[start:mid]
+            labels = [
+                tok if is_tgt else IGNORE_INDEX
+                for tok, is_tgt in zip(tok_buf[start + 1 : end], mask_buf[start + 1 : end])
+            ]
             yield input_ids, labels
 
-    if not drop_last and len(tok_buf) >= 2:
+        if pos >= compact_threshold:
+            del tok_buf[:pos]
+            del mask_buf[:pos]
+            pos = 0
+
+        chunk = list(itertools.islice(conv_iter, encode_chunk_size))
+        if not chunk:
+            break
+        for conv_tokens, conv_mask in _encode_chat_tokens_batch(chunk, tokenizer):
+            if not conv_tokens:
+                continue
+            tok_buf.extend(conv_tokens)
+            mask_buf.extend(conv_mask)
+            tok_buf.append(eos_id)
+            mask_buf.append(False)
+
+    remaining = len(tok_buf) - pos
+    if not drop_last and remaining >= 2:
         input_ids, labels = _shift_and_pad(
-            tok_buf,
-            mask_buf,
+            tok_buf[pos:],
+            mask_buf[pos:],
             pad_id=pad_id,
             seq_len=seq_len,
             pad_to_seq_len=True,

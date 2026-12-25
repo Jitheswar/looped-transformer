@@ -64,7 +64,7 @@ def sample_next_token(
         sorted_probs = sorted_probs.masked_fill(remove_mask, 0.0)
         sorted_probs = sorted_probs / sorted_probs.sum().clamp(min=1.0e-12)
         sampled_pos = torch.multinomial(sorted_probs, num_samples=1, generator=generator)
-        return int(sorted_indices[sampled_pos.item()].item())
+        return int(sorted_indices[sampled_pos].item())
     return int(torch.multinomial(probs, num_samples=1, generator=generator).item())
 
 
@@ -248,9 +248,8 @@ class CDBStreamingEngine:
             else None
         )
 
-        generated_ids: list[int] = []
+        pending_ids: list[int] = []
         depths: list[int] = []
-        prev_text = ""
         finish_reason = "length"
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
@@ -292,16 +291,16 @@ class CDBStreamingEngine:
                     finish_reason = "stop"
                     break
 
-                generated_ids.append(next_tok)
                 depths.append(exit_depth)
 
-                full_text = self.tokenizer.decode(generated_ids, skip_special_tokens=False)
-                if full_text.endswith("\ufffd") and len(full_text) >= len(prev_text):
+                pending_ids.append(next_tok)
+                chunk_text = self.tokenizer.decode(pending_ids, skip_special_tokens=False)
+                if chunk_text.endswith("\ufffd"):
                     # Hold incomplete multi-byte UTF-8 sequence until the next token finishes it.
                     delta_text = ""
                 else:
-                    delta_text = full_text[len(prev_text) :]
-                    prev_text = full_text
+                    delta_text = chunk_text
+                    pending_ids.clear()
 
                 yield StreamChunk(token_id=next_tok, text=delta_text, exit_depth=exit_depth)
 
@@ -324,7 +323,7 @@ class CDBStreamingEngine:
                 elapsed_s=float(elapsed),
                 tok_s=float(n_comp / elapsed) if n_comp > 0 else 0.0,
                 finish_reason=finish_reason,
-                depths=list(depths),
+                depths=depths,
             )
 
     def stream_chat(

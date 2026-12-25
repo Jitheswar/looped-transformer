@@ -40,6 +40,23 @@ class RotaryEmbedding(nn.Module):
         self.cos_cached = emb.cos()
         self.sin_cached = emb.sin()
 
+    def ensure_capacity(
+        self,
+        seq_len: int,
+        device: torch.device,
+        position_ids: Tensor | None = None,
+    ) -> None:
+        """Grow or move the RoPE cache outside compiled regions (avoids graph breaks)."""
+        if position_ids is not None and position_ids.numel() > 0:
+            max_pos = int(position_ids.max().item()) + 1
+            needed = max(seq_len, max_pos)
+        else:
+            needed = seq_len
+
+        if self.cos_cached.device != device or self.cos_cached.shape[0] < needed:
+            new_len = max(needed, self.max_seq_len)
+            self._build_cache(new_len, device=device)
+
     def get_cos_sin(
         self,
         seq_len: int,
@@ -52,7 +69,9 @@ class RotaryEmbedding(nn.Module):
         - If `position_ids` has shape `[T]`: returns `[1, 1, T, head_dim]`.
         - If `position_ids` has shape `[B, T]`: returns `[B, 1, T, head_dim]`.
         """
-        if position_ids is not None:
+        # Avoid Dynamo graph break (gb0124) from `Tensor.item()` inside compiled regions;
+        # callers pre-size via `ensure_capacity()` before invoking compiled blocks.
+        if position_ids is not None and not torch.compiler.is_compiling():
             max_pos = int(position_ids.max().item()) + 1 if position_ids.numel() > 0 else 1
             needed = max(seq_len, max_pos)
         else:

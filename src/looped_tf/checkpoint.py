@@ -21,6 +21,109 @@ _LATEST_FILE = "latest.txt"
 _STEP_PREFIX = "step_"
 
 
+class NonFiniteCheckpointError(ValueError):
+    """Raised when saving a checkpoint would persist NaN/Inf model or optimizer tensors."""
+
+
+def _fsync_dir(dir_path: Path) -> None:
+    """Best-effort POSIX directory fsync so renames/unlinks survive sudden power loss."""
+    fd: int | None = None
+    try:
+        fd = os.open(str(dir_path), os.O_RDONLY)
+        os.fsync(fd)
+    except OSError:
+        # Some filesystems (e.g., certain network mounts) reject fsync on directory fds.
+        pass
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _atomic_torch_save(payload: Any, dest_path: Path) -> None:
+    """Write a PyTorch checkpoint file with flush+fsync; remove partial file on error."""
+    try:
+        with dest_path.open("wb") as f:
+            torch.save(payload, f)
+            f.flush()
+            os.fsync(f.fileno())
+    except BaseException:
+        try:
+            dest_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _write_text_fsynced(dest_path: Path, text: str) -> None:
+    """Write UTF-8 text with flush+fsync; remove partial file on error."""
+    try:
+        with dest_path.open("w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+    except BaseException:
+        try:
+            dest_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def check_checkpoint_finite(
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer | None = None,
+    *,
+    is_dist: bool = False,
+    device: torch.device | str | None = None,
+    max_reported: int = 10,
+) -> tuple[bool, list[str]]:
+    """Verify model parameters and floating-point optimizer states contain no NaN/Inf.
+
+    Safe on single-device, DDP, and FSDP (``use_orig_params=True``) without triggering
+    any all-gather; checks local shards and all-reduces a single int flag when distributed.
+    """
+    bad: list[str] = []
+    infer_dev: torch.device | None = torch.device(device) if device is not None else None
+
+    for name, p in model.named_parameters():
+        if p.is_meta or p.numel() == 0:
+            continue
+        if infer_dev is None:
+            infer_dev = p.device
+        if not (p.is_floating_point() or p.is_complex()):
+            continue
+        if not bool(torch.isfinite(p.detach()).all()):
+            if len(bad) < max_reported:
+                bad.append(f"param:{name}")
+
+    if optimizer is not None:
+        for state_idx, state in enumerate(optimizer.state.values()):
+            if not isinstance(state, dict):
+                continue
+            for key, val in state.items():
+                if not torch.is_tensor(val) or val.is_meta or val.numel() == 0:
+                    continue
+                if not (val.is_floating_point() or val.is_complex()):
+                    continue
+                if not bool(torch.isfinite(val.detach()).all()):
+                    if len(bad) < max_reported:
+                        bad.append(f"optim:{state_idx}.{key}")
+
+    local_bad = 1 if bad else 0
+    if is_dist and dist.is_available() and dist.is_initialized():
+        comm_dev = (
+            torch.device("cpu")
+            if dist.get_backend() == "gloo"
+            else (infer_dev if infer_dev is not None else torch.device("cpu"))
+        )
+        flag_t = torch.tensor([local_bad], dtype=torch.int32, device=comm_dev)
+        dist.all_reduce(flag_t, op=dist.ReduceOp.MAX)
+        is_finite = int(flag_t.item()) == 0
+    else:
+        is_finite = local_bad == 0
+    return is_finite, bad
+
+
 def capture_rng_state(
     extra_generators: dict[str, torch.Generator] | None = None,
 ) -> dict[str, Any]:
@@ -83,9 +186,17 @@ def _list_step_dirs(checkpoint_root: Path) -> list[Path]:
 def _is_valid_checkpoint_dir(path: Path) -> bool:
     if not path.is_dir():
         return False
-    if not (path / "trainer_state.pt").is_file():
+    trainer_state = path / "trainer_state.pt"
+    try:
+        if not trainer_state.is_file() or trainer_state.stat().st_size <= 0:
+            return False
+        dcp_meta = path / "dcp" / ".metadata"
+        if (path / "dcp").is_dir() and dcp_meta.is_file() and dcp_meta.stat().st_size > 0:
+            return True
+        model_optim = path / "model_optim.pt"
+        return model_optim.is_file() and model_optim.stat().st_size > 0
+    except OSError:
         return False
-    return (path / "dcp").is_dir() or (path / "model_optim.pt").is_file()
 
 
 def find_latest_checkpoint(checkpoint_root: str | Path) -> Path | None:
@@ -95,8 +206,11 @@ def find_latest_checkpoint(checkpoint_root: str | Path) -> Path | None:
         return None
     latest_file = root / _LATEST_FILE
     if latest_file.is_file():
-        rel = latest_file.read_text(encoding="utf-8").strip()
-        if rel:
+        try:
+            rel = latest_file.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            rel = ""
+        if rel and rel.startswith(_STEP_PREFIX) and rel[len(_STEP_PREFIX) :].isdigit():
             candidate = root / rel
             if _is_valid_checkpoint_dir(candidate):
                 return candidate
@@ -116,13 +230,22 @@ def _resolve_checkpoint_dir(checkpoint_path: str | Path) -> Path:
     raise FileNotFoundError(f"No valid training checkpoint found at {checkpoint_path}")
 
 
-def _prune_old_checkpoints(checkpoint_root: Path, keep_last_n: int) -> None:
+def _prune_old_checkpoints(
+    checkpoint_root: Path,
+    keep_last_n: int,
+    protect_dir: Path | None = None,
+) -> None:
     if keep_last_n < 1:
         return
-    step_dirs = _list_step_dirs(checkpoint_root)
-    while len(step_dirs) > keep_last_n:
-        oldest = step_dirs.pop(0)
+    # Count only valid checkpoints so corrupt/partial dirs cannot evict the last known good one.
+    valid_dirs = [p for p in _list_step_dirs(checkpoint_root) if _is_valid_checkpoint_dir(p)]
+    protect_resolved = protect_dir.resolve() if protect_dir is not None else None
+    while len(valid_dirs) > keep_last_n:
+        oldest = valid_dirs.pop(0)
+        if protect_resolved is not None and oldest.resolve() == protect_resolved:
+            continue
         shutil.rmtree(oldest, ignore_errors=True)
+    _fsync_dir(checkpoint_root)
 
 
 def save_training_checkpoint(
@@ -134,17 +257,39 @@ def save_training_checkpoint(
     dataloader: Any | None = None,
     extra_generators: dict[str, torch.Generator] | None = None,
     keep_last_n: int = 3,
+    check_finite: bool = True,
 ) -> Path:
     """Save a full resumable training checkpoint (DCP when distributed, torch.save otherwise).
 
     Persists model weights, optimizer state, LR scheduler state, step counter, dataloader cursor,
     and per-rank Python/NumPy/PyTorch/CUDA RNG states (including named generators like `depth_gen`).
+
+    Hardened for HPC reliability:
+    - Rejects NaN/Inf model or optimizer tensors before touching disk when ``check_finite=True``.
+    - Flushes & fsyncs checkpoint files and parent directories before atomic replacement.
+    - Swaps existing ``step_XXXXXXXX`` via a backup dir so a failed replace never destroys it.
+    - Removes temporary staging directories/files on ``OSError`` / ``ENOSPC`` or any write error.
+    - Prunes only valid checkpoints so corrupt dirs can never evict the last known good checkpoint.
     """
     is_dist, rank, world_size = _dist_info()
+
+    if check_finite:
+        is_finite, bad_tensors = check_checkpoint_finite(
+            model, optimizer=optimizer, is_dist=is_dist
+        )
+        if not is_finite:
+            detail = ", ".join(bad_tensors) if bad_tensors else "detected on peer rank"
+            raise NonFiniteCheckpointError(
+                f"Refusing to save checkpoint at step {int(step)}: non-finite tensors ({detail})"
+            )
+
     root = Path(checkpoint_root)
     step_name = f"{_STEP_PREFIX}{int(step):08d}"
     ckpt_dir = root / step_name
     tmp_dir = root / f".tmp_{step_name}"
+    backup_dir = root / f".old_{step_name}"
+    tmp_latest = root / f".{_LATEST_FILE}.tmp"
+    rank_state_path = tmp_dir / f"rank_{rank}_state.pt"
 
     if rank == 0:
         root.mkdir(parents=True, exist_ok=True)
@@ -154,55 +299,83 @@ def save_training_checkpoint(
     if is_dist:
         dist.barrier()
 
-    if is_dist:
-        msd, osd = get_state_dict(model, optimizer)
-        dcp.save({"model": msd, "optimizer": osd}, checkpoint_id=str(tmp_dir / "dcp"))
-        backend = "dcp"
-    else:
-        torch.save(
-            {
-                "model": model.state_dict(),
-                "optimizer": optimizer.state_dict(),
-            },
-            tmp_dir / "model_optim.pt",
-        )
-        backend = "torch"
+    replaced_backup = False
+    try:
+        if is_dist:
+            msd, osd = get_state_dict(model, optimizer)
+            dcp.save({"model": msd, "optimizer": osd}, checkpoint_id=str(tmp_dir / "dcp"))
+            backend = "dcp"
+        else:
+            _atomic_torch_save(
+                {
+                    "model": model.state_dict(),
+                    "optimizer": optimizer.state_dict(),
+                },
+                tmp_dir / "model_optim.pt",
+            )
+            backend = "torch"
 
-    # Per-rank RNG & dataloader cursor state so depth/data streams resume deterministically.
-    rank_payload = {
-        "rank": rank,
-        "rng": capture_rng_state(extra_generators=extra_generators),
-        "dataloader": dataloader.state_dict() if dataloader is not None else None,
-    }
-    torch.save(rank_payload, tmp_dir / f"rank_{rank}_state.pt")
-
-    if rank == 0:
-        trainer_state = {
-            "step": int(step),
-            "backend": backend,
-            "world_size": world_size,
-            "scheduler": scheduler.state_dict() if scheduler is not None else None,
+        # Per-rank RNG & dataloader cursor state so depth/data streams resume deterministically.
+        rank_payload = {
+            "rank": rank,
+            "rng": capture_rng_state(extra_generators=extra_generators),
+            "dataloader": dataloader.state_dict() if dataloader is not None else None,
         }
-        torch.save(trainer_state, tmp_dir / "trainer_state.pt")
-        (tmp_dir / "meta.json").write_text(
-            json.dumps({"step": int(step), "backend": backend, "world_size": world_size}, indent=2),
-            encoding="utf-8",
-        )
+        _atomic_torch_save(rank_payload, rank_state_path)
 
-    if is_dist:
-        dist.barrier()
+        if rank == 0:
+            trainer_state = {
+                "step": int(step),
+                "backend": backend,
+                "world_size": world_size,
+                "scheduler": scheduler.state_dict() if scheduler is not None else None,
+            }
+            _atomic_torch_save(trainer_state, tmp_dir / "trainer_state.pt")
+            _write_text_fsynced(
+                tmp_dir / "meta.json",
+                json.dumps({"step": int(step), "backend": backend, "world_size": world_size}, indent=2),
+            )
+            _fsync_dir(tmp_dir)
 
-    if rank == 0:
-        if ckpt_dir.exists():
-            shutil.rmtree(ckpt_dir)
-        os.replace(tmp_dir, ckpt_dir)
-        tmp_latest = root / f".{_LATEST_FILE}.tmp"
-        with tmp_latest.open("w", encoding="utf-8") as f:
-            f.write(ckpt_dir.name + "\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_latest, root / _LATEST_FILE)
-        _prune_old_checkpoints(root, keep_last_n=keep_last_n)
+        if is_dist:
+            dist.barrier()
+
+        if rank == 0:
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir, ignore_errors=True)
+            if ckpt_dir.exists():
+                os.replace(ckpt_dir, backup_dir)
+                replaced_backup = True
+            os.replace(tmp_dir, ckpt_dir)
+            replaced_backup = False
+            _fsync_dir(root)
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir, ignore_errors=True)
+
+            _write_text_fsynced(tmp_latest, ckpt_dir.name + "\n")
+            os.replace(tmp_latest, root / _LATEST_FILE)
+            _fsync_dir(root)
+            _prune_old_checkpoints(root, keep_last_n=keep_last_n, protect_dir=ckpt_dir)
+    except BaseException:
+        if rank == 0:
+            if replaced_backup and backup_dir.exists() and not ckpt_dir.exists():
+                try:
+                    os.replace(backup_dir, ckpt_dir)
+                except OSError:
+                    pass
+            try:
+                tmp_latest.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if tmp_dir.exists():
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            _fsync_dir(root)
+        else:
+            try:
+                rank_state_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
 
     if is_dist:
         dist.barrier()

@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
+import numpy as np
 import torch
 import yaml
 from torch import Tensor
@@ -332,6 +333,7 @@ class SFTBatchLoader:
         rank: int = 0,
         world_size: int = 1,
         repeat: bool = True,
+        pin_memory: bool = True,
     ) -> None:
         if batch_size < 1:
             raise ValueError(f"batch_size must be >= 1, got {batch_size}")
@@ -346,6 +348,7 @@ class SFTBatchLoader:
         self.rank = int(rank)
         self.world_size = int(world_size)
         self.repeat = bool(repeat)
+        self.pin_memory = bool(pin_memory)
         self.batches_emitted = 0
         self.examples_consumed = 0
         self._seq_iter = self._build_sequence_iter()
@@ -396,13 +399,19 @@ class SFTBatchLoader:
             self.examples_consumed += 1
 
         self.batches_emitted += 1
-        x = torch.tensor(inp_rows, dtype=torch.long)
-        y = torch.tensor(lbl_rows, dtype=torch.long)
-        if device is not None:
-            dev = torch.device(device)
-            x = x.to(device=dev, non_blocking=(dev.type == "cuda"))
-            y = y.to(device=dev, non_blocking=(dev.type == "cuda"))
-        return x, y
+        dev = torch.device(device) if device is not None else None
+        is_cuda_target = dev is not None and dev.type == "cuda"
+        use_pin = self.pin_memory and torch.cuda.is_available() and (dev is None or is_cuda_target)
+
+        # Fill a single contiguous (2, B, T) buffer directly via NumPy (avoids slow
+        # torch.tensor(list[list[int]]) and guarantees pinned memory for async H2D).
+        buf = torch.empty((2, self.batch_size, self.seq_len), dtype=torch.long, pin_memory=use_pin)
+        np_buf = buf.numpy()
+        np_buf[0] = inp_rows
+        np_buf[1] = lbl_rows
+        if dev is not None:
+            buf = buf.to(device=dev, non_blocking=(is_cuda_target and use_pin))
+        return buf[0], buf[1]
 
     def state_dict(self) -> dict[str, Any]:
         return {
@@ -417,8 +426,18 @@ class SFTBatchLoader:
         self.batches_emitted = 0
         self.examples_consumed = 0
         self._seq_iter = self._build_sequence_iter()
-        for _ in range(target_batches):
-            _ = self.next_batch(device=None)
+        # Advance the sequence iterator directly without allocating unused tensors.
+        to_skip = target_batches * self.batch_size
+        for _ in range(to_skip):
+            try:
+                _ = next(self._seq_iter)
+            except StopIteration:
+                if not self.repeat:
+                    raise
+                self._seq_iter = self._build_sequence_iter()
+                _ = next(self._seq_iter)
+            self.examples_consumed += 1
+        self.batches_emitted = target_batches
 
 
 @dataclass

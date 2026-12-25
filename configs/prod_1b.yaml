@@ -42,7 +42,7 @@ train:
   beta1: 0.9
   beta2: 0.95
   optimizer: "muon"
-  warmup_steps: 2000
+  warmup_steps: 100
   total_steps: 2527
   data_dir: "data/pilot_mix_shards"
   tokenizer: "hf:tokenizers/looped_50k/tokenizer.json"
@@ -56,7 +56,7 @@ train:
   eval_interval: 500
   eval_batches: 8
   eval_depths: [4, 8, 16, 32]
-  checkpoint_interval: 1000
+  checkpoint_interval: 100
   keep_last_n: 3
   log_interval: 10
   seed: 42

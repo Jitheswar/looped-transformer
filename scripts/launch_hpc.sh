@@ -32,6 +32,7 @@ shift
 export TORCH_NCCL_ASYNC_ERROR_HANDLING="${TORCH_NCCL_ASYNC_ERROR_HANDLING:-1}"
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
+export TOKENIZERS_PARALLELISM="${TOKENIZERS_PARALLELISM:-false}"
 NPROC_PER_NODE="${NPROC_PER_NODE:-3}"
 
 # Locate torchrun (prefer project venv).
@@ -88,6 +89,7 @@ NO_RESUME=0
 HAS_OUTPUT_DIR=0
 HAS_RESUME=0
 OUTPUT_DIR="${DEFAULT_OUT_DIR}"
+DATA_DIR="data/pilot_mix_shards"
 FORWARD_ARGS=()
 
 while [[ $# -gt 0 ]]; do
@@ -130,6 +132,20 @@ while [[ $# -gt 0 ]]; do
             FORWARD_ARGS+=("$1")
             shift
             ;;
+        --data-dir)
+            if [[ $# -lt 2 ]]; then
+                echo "[launch_hpc] ERROR: --data-dir requires a value." >&2
+                exit 2
+            fi
+            DATA_DIR="$2"
+            FORWARD_ARGS+=("$1" "$2")
+            shift 2
+            ;;
+        --data-dir=*)
+            DATA_DIR="${1#*=}"
+            FORWARD_ARGS+=("$1")
+            shift
+            ;;
         *)
             FORWARD_ARGS+=("$1")
             shift
@@ -138,10 +154,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Pre-flight assertions: fail fast before spawning distributed workers.
-DATA_META="data/pilot_mix_shards/meta.json"
+DATA_META="${DATA_DIR}/meta.json"
 TOKENIZER_JSON="tokenizers/looped_50k/tokenizer.json"
 
-if [[ ! -f "${DATA_META}" ]]; then
+if [[ "${MODE}" != "sft" && ! -f "${DATA_META}" ]]; then
     echo "[launch_hpc] ERROR: Missing dataset metadata: ${DATA_META}" >&2
     exit 1
 fi
@@ -168,7 +184,7 @@ fi
 if [[ "${NO_RESUME}" -eq 0 && "${HAS_RESUME}" -eq 0 ]]; then
     FINAL_ARGS+=("--resume" "auto")
 fi
-FINAL_ARGS+=("${FORWARD_ARGS[@]}")
+FINAL_ARGS+=("${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}")
 
 LAUNCH_CMD=("${TORCHRUN}" "--standalone" "--nproc_per_node=${NPROC_PER_NODE}" "${SCRIPT_PATH}" "${FINAL_ARGS[@]}")
 
@@ -177,6 +193,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo "TORCH_NCCL_ASYNC_ERROR_HANDLING=${TORCH_NCCL_ASYNC_ERROR_HANDLING}"
     echo "PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF}"
     echo "OMP_NUM_THREADS=${OMP_NUM_THREADS}"
+    echo "TOKENIZERS_PARALLELISM=${TOKENIZERS_PARALLELISM}"
     echo "${LAUNCH_CMD[*]}"
     exit 0
 fi

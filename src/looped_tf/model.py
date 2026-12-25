@@ -304,6 +304,10 @@ class MTPHead(nn.Module):
         attn_mask: Tensor | None = None,
     ) -> Tensor:
         fused = self.proj(torch.cat([self.norm_h(h_prev), self.norm_e(e_next)], dim=-1))
+        # Lossless widening under autocast(bf16) so mtp_head.block matches Prelude/Coda input dtype
+        # and avoids an extra torch.compile specialization on TransformerBlock.forward.
+        if fused.dtype != h_prev.dtype:
+            fused = fused.to(h_prev.dtype)
         return self.block(fused, rope=rope, position_ids=position_ids, attn_mask=attn_mask)
 
 
@@ -466,13 +470,15 @@ class PreludeCoreCodaLM(nn.Module):
         """Run token embedding + Prelude blocks to produce static anchor `e: [B, T, D]`."""
         x = self.tok_emb(input_ids)
         for idx, block in enumerate(self.prelude):
+            # Avoid Dynamo guard specialization on layer_idx when KV cache is unused.
+            block_layer_idx = idx if kv_cache is not None else 0
             x = block(
                 x,
                 rope=self.rope,
                 position_ids=position_ids,
                 attn_mask=attn_mask,
                 kv_cache=kv_cache,
-                layer_idx=idx,
+                layer_idx=block_layer_idx,
                 step_idx=0,
                 is_core=False,
                 cache_slot_indices=cache_slot_indices,
@@ -502,6 +508,10 @@ class PreludeCoreCodaLM(nn.Module):
     ) -> tuple[Tensor, Tensor | None]:
         """Execute one recurrent Core iteration, returning `(s_next, loop_state_next)`."""
         s_in = self.adapter(torch.cat([s, e], dim=-1))
+        # Lossless widening under autocast(bf16) with fp32 master weights: adapter (Linear) emits
+        # bf16 while SandwichNorm emits fp32, which otherwise doubles core[0] compile graphs.
+        if s_in.dtype != s.dtype:
+            s_in = s_in.to(s.dtype)
         if self.step_emb is not None:
             clamped_idx = min(step_idx, self.step_emb.num_embeddings - 1)
             idx_t = torch.tensor(clamped_idx, device=s_in.device, dtype=torch.long)
@@ -509,7 +519,7 @@ class PreludeCoreCodaLM(nn.Module):
 
         x = s_in
         base_layer = self.config.prelude_layers
-        # Avoid Dynamo guard specialization on step_idx when KV cache is unused.
+        # Avoid Dynamo guard specialization on layer_idx / step_idx when KV cache is unused.
         block_step_idx = step_idx if kv_cache is not None else 0
         use_ckpt = (
             self.activation_checkpointing
@@ -526,20 +536,21 @@ class PreludeCoreCodaLM(nn.Module):
                     position_ids,
                     attn_mask,
                     None,
-                    base_layer + offset,
+                    0,
                     0,
                     True,
                     None,
                     use_reentrant=False,
                 )
             else:
+                block_layer_idx = (base_layer + offset) if kv_cache is not None else 0
                 x = block(
                     x,
                     rope=self.rope,
                     position_ids=position_ids,
                     attn_mask=attn_mask,
                     kv_cache=kv_cache,
-                    layer_idx=base_layer + offset,
+                    layer_idx=block_layer_idx,
                     step_idx=block_step_idx,
                     is_core=True,
                     cache_slot_indices=cache_slot_indices,
@@ -562,6 +573,12 @@ class PreludeCoreCodaLM(nn.Module):
         cache_slot_indices: Tensor | None = None,
     ) -> Tensor:
         """Execute one recurrent iteration of the weight-shared Core with mandatory `e` injection."""
+        if (
+            position_ids is not None
+            and self._compiled_mode is not None
+            and not torch.compiler.is_compiling()
+        ):
+            self.rope.ensure_capacity(s.shape[1], s.device, position_ids=position_ids)
         s_next, _ = self.core_step_stateful(
             s,
             e,
@@ -586,13 +603,15 @@ class PreludeCoreCodaLM(nn.Module):
         x = s
         base_layer = self.config.prelude_layers + self.config.core_layers
         for offset, block in enumerate(self.coda):
+            # Avoid Dynamo guard specialization on layer_idx when KV cache is unused.
+            block_layer_idx = (base_layer + offset) if kv_cache is not None else 0
             x = block(
                 x,
                 rope=self.rope,
                 position_ids=position_ids,
                 attn_mask=attn_mask,
                 kv_cache=kv_cache,
-                layer_idx=base_layer + offset,
+                layer_idx=block_layer_idx,
                 step_idx=0,
                 is_core=False,
                 cache_slot_indices=cache_slot_indices,
@@ -608,6 +627,12 @@ class PreludeCoreCodaLM(nn.Module):
         cache_slot_indices: Tensor | None = None,
     ) -> Tensor:
         """Run Coda blocks + final RMSNorm + LM head on recurrent state `s`."""
+        if (
+            position_ids is not None
+            and self._compiled_mode is not None
+            and not torch.compiler.is_compiling()
+        ):
+            self.rope.ensure_capacity(s.shape[1], s.device, position_ids=position_ids)
         x = self.run_coda_hidden(
             s,
             position_ids=position_ids,
@@ -650,6 +675,9 @@ class PreludeCoreCodaLM(nn.Module):
             raise ValueError(f"num_steps must be >= 1, got {r}")
         if tbptt_k is not None and tbptt_k < 1:
             raise ValueError(f"tbptt_k must be >= 1, got {tbptt_k}")
+
+        if position_ids is not None and not torch.compiler.is_compiling():
+            self.rope.ensure_capacity(input_ids.shape[1], input_ids.device, position_ids=position_ids)
 
         e = self.run_prelude(
             input_ids,
