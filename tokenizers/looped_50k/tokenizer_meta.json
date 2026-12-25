@@ -1,0 +1,77 @@
+{
+  "bytes_trained": 1000006733,
+  "compression_stats": {
+    "english_prose": {
+      "bytes": 293,
+      "custom_bytes_per_token": 6.1042,
+      "custom_tokens": 48,
+      "gpt2_bytes_per_token": 5.9796,
+      "gpt2_tokens": 49,
+      "ratio_vs_gpt2": 0.9796
+    },
+    "latex_math": {
+      "bytes": 154,
+      "custom_bytes_per_token": 2.0811,
+      "custom_tokens": 74,
+      "gpt2_bytes_per_token": 1.925,
+      "gpt2_tokens": 80,
+      "ratio_vs_gpt2": 0.925
+    },
+    "python_code": {
+      "bytes": 280,
+      "custom_bytes_per_token": 3.0769,
+      "custom_tokens": 91,
+      "gpt2_bytes_per_token": 2.2047,
+      "gpt2_tokens": 127,
+      "ratio_vs_gpt2": 0.7165
+    },
+    "rust_code": {
+      "bytes": 400,
+      "custom_bytes_per_token": 3.2787,
+      "custom_tokens": 122,
+      "gpt2_bytes_per_token": 2.0101,
+      "gpt2_tokens": 199,
+      "ratio_vs_gpt2": 0.6131
+    }
+  },
+  "docs_trained": 165397,
+  "domains": [
+    {
+      "name": "fineweb_edu",
+      "path": "hf:HuggingFaceFW/fineweb-edu:sample-10BT@train",
+      "weight": 0.55
+    },
+    {
+      "name": "code",
+      "path": "hf:bigcode/starcoderdata@train",
+      "weight": 0.25
+    },
+    {
+      "name": "finemath",
+      "path": "hf:HuggingFaceTB/finemath:finemath-3plus@train",
+      "weight": 0.15
+    },
+    {
+      "name": "openr1_math",
+      "path": "hf:open-r1/OpenR1-Math-220k:default@train",
+      "weight": 0.05
+    }
+  ],
+  "eos_id": 0,
+  "max_bytes": 1000000000,
+  "max_token_length": null,
+  "min_frequency": 2,
+  "pad_id": 1,
+  "pretokenizer_pattern": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[ ]{2,}|\\t+| ?(?:->|=>|::|!=|<=|>=|&&|\\|\\||==|\\+=|-=|\\*=|/=|<<=|>>=|<<|>>)|\\\\\\\\| ?\\\\[A-Za-z]{2,}|\\\\[ntr](?![A-Za-z])|[^\\r\\n\\p{L}\\p{N}\\\\]?\\p{L}+|\\p{N}| ?(?:(?!(?:->|=>|::|!=|<=|>=|&&|\\|\\||==|\\+=|-=|\\*=|/=|<<=|>>=|<<|>>)|\\\\\\\\|\\\\[A-Za-z]{2,}|\\\\[ntr](?![A-Za-z]))[^\\s\\p{L}\\p{N}])+[\\r\\n]*|[\\r\\n]+|\\s+",
+  "requested_vocab_size": 50304,
+  "seed": 42,
+  "special_tokens": {
+    "<|/think|>": 5,
+    "<|endoftext|>": 0,
+    "<|im_end|>": 3,
+    "<|im_start|>": 2,
+    "<|pad|>": 1,
+    "<|think|>": 4
+  },
+  "vocab_size": 50304
+}
