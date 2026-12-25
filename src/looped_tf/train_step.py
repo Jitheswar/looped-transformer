@@ -64,7 +64,9 @@ def tbptt_forward_and_loss(
     # Route through model(...) so FSDP/DDP root forward hooks and _lazy_init run cleanly.
     effective_aux = eff_aux_idx if config.aux_depth_loss_weight > 0.0 else None
     use_mtp = config.use_mtp and config.mtp_loss_weight > 0.0 and labels.shape[1] > 1
-    mtp_next_tokens = labels[:, :-1].clamp(min=0) if use_mtp else None
+    mtp_next_tokens = (
+        torch.where(labels[:, :-1] >= 0, labels[:, :-1], input_ids[:, 1:]) if use_mtp else None
+    )
     out = model(
         input_ids,
         num_steps=r,

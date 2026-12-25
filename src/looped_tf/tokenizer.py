@@ -112,6 +112,20 @@ class LoopedTokenizer:
         assert self._tiktoken is not None
         return self._tiktoken.decode(valid_ids, errors="replace")
 
+    def token_to_id(self, token: str) -> int | None:
+        """Return the integer token ID for an exact vocabulary token, or ``None`` if absent."""
+        if self.backend == "byte":
+            return self.eos_id if token == "<|endoftext|>" else None
+        if self.backend == "hf":
+            assert self._hf is not None
+            tid = self._hf.token_to_id(token)
+            return int(tid) if tid is not None else None
+        assert self._tiktoken is not None
+        try:
+            return int(self._tiktoken.encode_single_token(token))
+        except KeyError:
+            return None
+
     def __repr__(self) -> str:
         return (
             f"LoopedTokenizer(spec={self.spec!r}, backend={self.backend!r}, "

@@ -1,0 +1,61 @@
+# General-purpose SFT configuration for Prelude-Core-Coda Looped Transformer.
+# Keeps `datasets` lazily imported; pre-wired for HuggingFaceTB/smoltalk,
+# allenai/tulu-3-sft-mixture, and optional <|think|> reasoning traces.
+
+tokenizer: hf:tokenizers/looped_50k/tokenizer.json
+
+sft:
+  batch_size: 4
+  seq_len: 2048
+  lr: 3.0e-5
+  muon_lr: 3.0e-5
+  min_lr_ratio: 0.1
+  weight_decay: 0.01
+  beta1: 0.9
+  beta2: 0.95
+  optimizer: "muon"
+  warmup_steps: 100
+  max_steps: 2000
+  grad_clip: 1.0
+  dtype: "bfloat16"
+  distributed_strategy: "fsdp"
+  compile_model: true
+  compile_mode: "default"
+  activation_checkpointing: true
+  packing: true
+  disable_mtp: true
+  r_min: 1
+  r_max: 64
+  r_mean: 16.0
+  r_sigma: 0.5
+  k_bptt: 8
+  aux_depth_loss_weight: 0.1
+  eval_interval: 100
+  eval_batches: 8
+  checkpoint_interval: 500
+  keep_last_n: 3
+  log_interval: 10
+  seed: 42
+
+datasets:
+  - name: smoltalk
+    weight: 0.85
+    path: hf:HuggingFaceTB/smoltalk:all@train
+    format: messages
+
+  # Alternative general-purpose mix:
+  # - name: tulu3
+  #   weight: 0.85
+  #   path: hf:allenai/tulu-3-sft-mixture@train
+  #   format: messages
+
+  - name: openr1_math
+    weight: 0.15
+    path: hf:open-r1/OpenR1-Math-220k:default@train
+    format: openr1_math
+
+val_datasets:
+  - name: smoltalk_val
+    weight: 1.0
+    path: hf:HuggingFaceTB/smoltalk:all@test
+    format: messages
