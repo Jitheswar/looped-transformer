@@ -28,6 +28,8 @@
 
 **Tasks**
 - [ ] Add WSD LR schedule (`lr_schedule: "wsd"`: linear warmup → constant stable LR → configurable decay) in `src/looped_tf/config.py` and `scripts/train.py` (enables pause/eval/budget extension or MoE upcycling).
+- [ ] Optimizer safety (`src/looped_tf/optim.py`): verify `HybridMuonAdamW` uses Moonlight shape-adjusted RMS scaling (`0.2 · √max(A, B)`) with decoupled weight decay.
+- [ ] **MuonClip / QK-Clip safeguard** (`src/looped_tf/optim.py`): add as a drop-in safeguard if attention logit spikes appear at `r_mean=32` — track per-head max attention logit `S_max^h` and rescale `W_q^h, W_k^h` by `√(τ / S_max^h)` when `S_max^h > τ` (`τ = 100`).
 - [ ] Build 15B–30B token shards on HPC (FineWeb-Edu, StarCoderData / The Stack v2, FineMath, Cosmopedia v2).
 - [ ] Stage 1 (Stable): launch `./scripts/launch_hpc.sh prod` at constant LR after `warmup_steps`.
 - [ ] Stage 2 (Annealing, final 10–15% tokens): run WSD decay on high-density reasoning/math (`OpenR1-Math-220k`, `OpenThoughts3`) and clean code (`Python-Edu`).
@@ -47,10 +49,14 @@
 **Acceptance Gate**
 - [ ] `tests/test_sft_tools.py`: 100% of system, user, tool-response, and `<|pad|>` tokens masked (`-100`); assistant text, `<|think|>`, `<|/think|>`, tool-call invocations, and closing `<|im_end|>` unmasked.
 
-### 7B — Verifiable-Reward RL / GRPO (`scripts/rlvr.py`, `src/looped_tf/verifiers.py`)
+### 7B — Verifiable-Reward RL / DAPO & Dr. GRPO (`scripts/rlvr.py`, `src/looped_tf/verifiers.py`)
 
 **Tasks**
-- [ ] Critic-free GRPO (`G ∈ {4, 8}` completions/prompt, group-normalized advantages, KL regularization to SFT reference).
+- [ ] Critic-free RLVR (`G ∈ {4, 8}` completions/prompt, KL regularization to SFT reference), replacing vanilla GRPO defaults with DAPO & Dr. GRPO fixes:
+  - **Clip-Higher (DAPO)**: asymmetric clip bounds (`ε_low = 0.2`, `ε_high = 0.28`) to prevent entropy collapse.
+  - **Unbiased Advantage & Token-Level Loss (Dr. GRPO / DAPO)**: `Â_i = r_i - mean(r)` (no `1/|y_i|` or group-std division); normalize loss over total batch tokens.
+  - **Dynamic Sampling (DAPO)**: drop/resample prompt groups where all `G` completions score identically (`0%` or `100%`).
+  - **GSPO note**: if upcycling to `4B` MoE later (Phase 8), switch to sequence-level importance ratios.
 - [ ] Deterministic verifiers in `src/looped_tf/verifiers.py`: math (`sympy` + boxed extraction), code (sandboxed Python + timeouts + unit tests), tool use (strict JSON/schema validation).
 - [ ] **Unpenalized CoT (Mandatory)**: score final answer after `<|/think|>` only; never attach length/style/monitor penalties to `<|think|>...<|/think|>` or penalize CDB exit depth `r_t`.
 - [ ] **Asymmetric Calibration Reward**: `+1.0` verified correct, `0.0` explicit well-formatted abstention, `-1.0` confident incorrect (incentivizes abstention at confidence `< 50%`).
@@ -65,6 +71,11 @@
 
 **Acceptance Gate**
 - [ ] `tests/test_dpo.py`: DPO/SimPO loss parity, assistant-only masking on chosen/rejected pairs, 3-step offline smoke test with decreasing loss and `0` `torch.compile` recompiles.
+
+### 7D — Adaptive Depth Calibration *(Optional, Post-Training / Inference — `src/looped_tf/halting.py`)*
+
+**Tasks**
+- [ ] Optional post-training calibration to avoid under-allocating recurrence loops on hard queries: either two-stage learned exit-gate training (entropy-regularized uniform prior → adaptive gate) or calibrating a per-domain `r_min` / exit threshold (`tau`) on ~200 unlabelled prompts.
 
 ## Phase 8 — Optional Post-1.1B Scaling *(start only after Phase 7 is evaluated and green)*
 
