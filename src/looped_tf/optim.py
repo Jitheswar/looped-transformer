@@ -25,6 +25,10 @@ def _is_muon_param(clean_name: str, shape: tuple[int, ...]) -> bool:
     return not any(tok in clean_name for tok in _ADAMW_ONLY_TOKENS)
 
 
+def _is_core_norm_post_param(clean_name: str) -> bool:
+    return clean_name.startswith("core.") and clean_name.endswith(".norm_post.weight")
+
+
 def _newton_schulz_5(grad: Tensor, steps: int = 5, eps: float = 1.0e-7) -> Tensor:
     """Quintic Newton-Schulz orthogonalization (Keller Jordan / Moonlight coefficients).
 
@@ -105,6 +109,8 @@ class HybridMuonAdamW(torch.optim.Optimizer):
         eps: float = 1.0e-8,
         muon_momentum: float = 0.95,
         muon_ns_steps: int = 5,
+        adamw_core_norm_post_params: list[nn.Parameter] | None = None,
+        core_norm_post_lr_mult: float = 1.0,
     ) -> None:
         if len(muon_params) != len(muon_shapes):
             raise ValueError("muon_params and muon_shapes must have the same length")
@@ -141,6 +147,17 @@ class HybridMuonAdamW(torch.optim.Optimizer):
                 "eps": eps,
             },
         ]
+        if adamw_core_norm_post_params:
+            param_groups.append(
+                {
+                    "params": adamw_core_norm_post_params,
+                    "is_muon": False,
+                    "lr": lr * core_norm_post_lr_mult,
+                    "weight_decay": 0.0,
+                    "betas": betas,
+                    "eps": eps,
+                }
+            )
         super().__init__(param_groups, defaults={})
         self._shard_lens_cache: dict[tuple[int, int], list[int]] = {}
 
@@ -262,12 +279,15 @@ def build_optimizer(
     muon_shapes: list[tuple[int, ...]] = []
     decay_params: list[nn.Parameter] = []
     no_decay_params: list[nn.Parameter] = []
+    core_norm_post_params: list[nn.Parameter] = []
 
     shape_map: dict[str, tuple[int, ...]] = {}
     if orig_shapes is not None:
         shape_map = {_clean_param_name(k): tuple(v) for k, v in orig_shapes.items()}
 
     use_muon = train_cfg.optimizer == "muon"
+    lr_mult = float(train_cfg.core_norm_post_lr_mult)
+    split_core_np = lr_mult != 1.0
     for raw_name, p in model.named_parameters():
         if not p.requires_grad:
             continue
@@ -279,6 +299,8 @@ def build_optimizer(
             muon_shapes.append(shape)
         elif len(shape) >= 2:
             decay_params.append(p)
+        elif split_core_np and _is_core_norm_post_param(clean_name):
+            core_norm_post_params.append(p)
         else:
             no_decay_params.append(p)
 
@@ -295,13 +317,24 @@ def build_optimizer(
             betas=(train_cfg.beta1, train_cfg.beta2),
             muon_momentum=train_cfg.muon_momentum,
             muon_ns_steps=train_cfg.muon_ns_steps,
+            adamw_core_norm_post_params=core_norm_post_params if core_norm_post_params else None,
+            core_norm_post_lr_mult=lr_mult,
         )
 
+    adamw_groups: list[dict[str, Any]] = [
+        {"params": decay_params, "weight_decay": train_cfg.weight_decay},
+        {"params": no_decay_params, "weight_decay": 0.0},
+    ]
+    if core_norm_post_params:
+        adamw_groups.append(
+            {
+                "params": core_norm_post_params,
+                "lr": train_cfg.lr * lr_mult,
+                "weight_decay": 0.0,
+            }
+        )
     return torch.optim.AdamW(
-        [
-            {"params": decay_params, "weight_decay": train_cfg.weight_decay},
-            {"params": no_decay_params, "weight_decay": 0.0},
-        ],
+        adamw_groups,
         lr=train_cfg.lr,
         betas=(train_cfg.beta1, train_cfg.beta2),
     )

@@ -1,0 +1,41 @@
+# Production HPC Pretraining Data Mix (Pilot 150M / Prod 1B)
+# Compatible with both `scripts/train_tokenizer.py --config` and `scripts/prepare_data.py --config`.
+
+output_dir: data/pilot_mix_shards
+tokenizer: hf:tokenizers/looped_50k/tokenizer.json
+dtype: uint16
+shard_size_tokens: 100000000
+val_tokens: 20000000
+val_ratio: 0.02
+seed: 42
+
+decontaminate_benchmarks:
+  - arc_challenge
+  - hellaswag
+  - gsm8k
+decontaminate_index: data/decontam_13gram.bin
+
+domains:
+  - name: fineweb_edu
+    weight: 0.55
+    path: hf:HuggingFaceFW/fineweb-edu:sample-10BT@train
+    text_field: text
+
+  - name: code
+    weight: 0.25
+    path: hf:bigcode/starcoderdata@train
+    text_field: content
+    data_dirs:
+      - python
+      - c
+      - rust
+
+  - name: finemath
+    weight: 0.15
+    path: hf:HuggingFaceTB/finemath:finemath-3plus@train
+    text_field: text
+
+  - name: openr1_math
+    weight: 0.05
+    path: hf:open-r1/OpenR1-Math-220k:default@train
+    format: openr1_math

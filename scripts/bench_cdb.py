@@ -30,6 +30,7 @@ def _calibrate_mixed_model(
     device: torch.device,
     r_max: int,
     steps: int = 100,
+    halting_probe: str = "coda",
 ) -> None:
     """Train a mixed easy/hard model with a non-conflicting soft-to-sharp depth schedule.
 
@@ -46,6 +47,7 @@ def _calibrate_mixed_model(
     model.train()
     gen = torch.Generator(device=device).manual_seed(1234)
     use_amp = device.type == "cuda"
+    probe_fn = model.run_logit_lens if halting_probe == "logit_lens" else model.run_coda
 
     for step in range(steps):
         bsz = 64
@@ -71,18 +73,18 @@ def _calibrate_mixed_model(
             for k in range(n_early):
                 s = model.core_step(s, e, step_idx=k)
                 if k in (1, 2, 3):
-                    lg = model.run_logit_lens(s).squeeze(1)
+                    lg = probe_fn(s).squeeze(1)
                     lg_easy = lg[: bsz // 2].float()
                     lg_hard = lg[bsz // 2 :].float()
                     easy_early_logits.append(lg_easy)
                     loss = loss + 0.8 * F.cross_entropy(lg_easy, targets_easy)
                     log_p_hard = F.log_softmax(lg_hard, dim=-1)
                     loss = loss + 0.8 * F.kl_div(log_p_hard, hard_soft, reduction="batchmean")
-                    if k == 3:
+                    if k == 3 and halting_probe == "logit_lens":
                         coda_lg = model.run_coda(s).squeeze(1)
                         loss = loss + 0.6 * F.cross_entropy(coda_lg[: bsz // 2].float(), targets_easy)
                 elif k in (10, 13, n_early - 1):
-                    lg = model.run_logit_lens(s).squeeze(1)
+                    lg = probe_fn(s).squeeze(1)
                     loss = loss + 0.8 * F.cross_entropy(lg.float(), targets)
 
             coda_lg_16 = model.run_coda(s).squeeze(1)
@@ -104,7 +106,7 @@ def _calibrate_mixed_model(
                 s_tail = s_w.detach()
                 for k in range(n_early + warmup, r_max):
                     s_tail = model.core_step(s_tail, e, step_idx=k)
-                lg_final = model.run_logit_lens(s_tail).squeeze(1)
+                lg_final = probe_fn(s_tail).squeeze(1)
                 coda_final = model.run_coda(s_tail).squeeze(1)
                 loss = loss + 0.8 * F.cross_entropy(lg_final.float(), targets)
                 loss = loss + 1.5 * F.cross_entropy(coda_final.float(), targets)
@@ -178,6 +180,7 @@ def main() -> None:
     parser.add_argument("--r-max", type=int, default=32)
     parser.add_argument("--tau", type=float, default=5.0e-4)
     parser.add_argument("--kv-cache-mode", type=str, default="recycled", choices=["recycled", "copy_on_exit"])
+    parser.add_argument("--halting-probe", type=str, default="coda", choices=["coda", "logit_lens"])
     parser.add_argument("--calib-steps", type=int, default=100)
     parser.add_argument("--verify", action="store_true", help="Assert CDB speedup and accuracy parity.")
     args = parser.parse_args()
@@ -206,7 +209,13 @@ def main() -> None:
             cdb_min_batch=args.min_stage_batch,
         )
         model = PreludeCoreCodaLM(cfg).to(device=device, dtype=torch.float32)
-        _calibrate_mixed_model(model, device=device, r_max=args.r_max, steps=args.calib_steps)
+        _calibrate_mixed_model(
+            model,
+            device=device,
+            r_max=args.r_max,
+            steps=args.calib_steps,
+            halting_probe=args.halting_probe,
+        )
         model = model.to(dtype=dtype).eval()
 
     vocab = model.config.vocab_size
@@ -245,7 +254,7 @@ def main() -> None:
         r_min=1,
         r_max=args.r_max,
         kv_cache_mode=args.kv_cache_mode,
-        halting_probe="logit_lens",
+        halting_probe=args.halting_probe,
         use_kv_cache=True,
         max_seq_len=16,
     )
@@ -276,7 +285,7 @@ def main() -> None:
     mean_hard = float(depths_f[~is_easy_t].mean().item())
 
     print("=== Continuous Depth Batching (CDB) vs Fixed-Depth Benchmark ===")
-    print(f"Device: {device} | dtype: {dtype} | N={args.num_requests} | B_core={args.batch_size} | K={args.min_stage_batch} | r_max={args.r_max} | tau={args.tau}")
+    print(f"Device: {device} | dtype: {dtype} | N={args.num_requests} | B_core={args.batch_size} | K={args.min_stage_batch} | r_max={args.r_max} | tau={args.tau} | probe={args.halting_probe}")
     print(f"Fixed-depth (r={args.r_max:>2}): {fixed_tps:8.2f} tok/s | time={fixed_time:.4f}s | mean_depth={args.r_max:.2f} | acc={fixed_acc:.4f}")
     print(f"CDB   (adaptive) : {cdb_tps:8.2f} tok/s | time={cdb_res.wall_time_sec:.4f}s | mean_depth={mean_depth:.2f} (easy={mean_easy:.2f}, hard={mean_hard:.2f}) | acc={cdb_acc:.4f}")
     print(f"Speedup: {speedup:.2f}x | Top-1 agreement: {agreement:.4f} | Core token-steps: {cdb_res.total_core_token_steps} vs {args.num_requests * args.r_max}")
@@ -292,7 +301,7 @@ def main() -> None:
         r_min=1,
         r_max=args.r_max,
         kv_cache_mode="copy_on_exit",
-        halting_probe="logit_lens",
+        halting_probe=args.halting_probe,
         use_kv_cache=True,
         max_seq_len=16,
     )

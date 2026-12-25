@@ -14,7 +14,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-import tiktoken
 import torch
 import torch.nn.functional as F
 from lm_eval.api.instance import Instance
@@ -26,6 +25,7 @@ from torch import Tensor
 from .halting import CDBRequest, ContinuousDepthBatcher, compute_step_kl
 from .kv_cache import create_kv_cache
 from .model import PreludeCoreCodaLM
+from .tokenizer import LoopedTokenizer
 
 logger = logging.getLogger("looped_tf.eval_adapter")
 
@@ -34,25 +34,21 @@ _DTYPE_MAP: dict[str, torch.dtype] = {
     "float32": torch.float32,
 }
 _VALID_HALTING_MODES = frozenset({"fixed", "cdb"})
+_VALID_HALTING_PROBES = frozenset({"coda", "logit_lens"})
 _VALID_CACHE_MODES = frozenset({"recycled", "copy_on_exit"})
 
 
 class _EvalTokenizer:
-    """Tokenizer supporting `tiktoken` encodings (default `gpt2`) and raw UTF-8 `byte`."""
+    """Tokenizer supporting ``hf:/path/to/tokenizer.json``, ``tiktoken``, and raw UTF-8 ``byte``."""
 
     def __init__(self, encoding_name: str, model_vocab_size: int) -> None:
         self.encoding_name = encoding_name
         self.model_vocab_size = model_vocab_size
         self._warned_vocab_fold = False
 
-        if encoding_name == "byte":
-            self._enc = None
-            raw_eot = 256
-            self.raw_vocab_size = 257
-        else:
-            self._enc = tiktoken.get_encoding(encoding_name)
-            raw_eot = int(self._enc.eot_token)
-            self.raw_vocab_size = int(self._enc.n_vocab)
+        self._tok = LoopedTokenizer(encoding_name)
+        self.raw_vocab_size = int(self._tok.vocab_size)
+        raw_eot = int(self._tok.eos_id)
 
         if model_vocab_size < self.raw_vocab_size:
             self._fold_vocab = True
@@ -71,20 +67,13 @@ class _EvalTokenizer:
             self.eot_token_id = raw_eot
 
     def encode(self, text: str) -> list[int]:
-        if self._enc is None:
-            ids = list(text.encode("utf-8", errors="ignore"))
-        else:
-            ids = self._enc.encode(text, disallowed_special=())
+        ids = self._tok.encode(text)
         if self._fold_vocab:
             return [tok % self.model_vocab_size for tok in ids]
         return ids
 
     def decode(self, token_ids: list[int]) -> str:
-        if self._enc is None:
-            byte_vals = bytes(tok for tok in token_ids if 0 <= tok <= 255)
-            return byte_vals.decode("utf-8", errors="replace")
-        valid_ids = [tok for tok in token_ids if 0 <= tok < self._enc.n_vocab]
-        return self._enc.decode(valid_ids, errors="replace")
+        return self._tok.decode(token_ids, skip_special_tokens=False)
 
 
 def _parse_until(until: Any) -> list[str]:
@@ -146,6 +135,7 @@ class LoopedTFHarnessLM(LM):
         tau: float | str = 5.0e-4,
         r_max: int | str = 32,
         kv_cache_mode: str = "recycled",
+        halting_probe: str = "coda",
         batch_size: int | str = 16,
         device: str | None = None,
         r_min: int | str = 1,
@@ -170,10 +160,16 @@ class LoopedTFHarnessLM(LM):
             raise ValueError(
                 f"kv_cache_mode must be one of {sorted(_VALID_CACHE_MODES)}, got {kv_cache_mode!r}"
             )
+        probe_str = str(halting_probe)
+        if probe_str not in _VALID_HALTING_PROBES:
+            raise ValueError(
+                f"halting_probe must be one of {sorted(_VALID_HALTING_PROBES)}, got {halting_probe!r}"
+            )
 
         self._dtype_name = dtype_str
         self._dtype = _DTYPE_MAP[dtype_str]
         self.halting_mode = halting_str
+        self.halting_probe = probe_str
         self.tau = float(tau)
         self.r_min = int(r_min)
         self.r_max = int(r_max)
@@ -257,6 +253,7 @@ class LoopedTFHarnessLM(LM):
         )
         return {
             "halting_mode": self.halting_mode,
+            "halting_probe": self.halting_probe if self.halting_mode == "cdb" else None,
             "num_steps": self.num_steps if self.halting_mode == "fixed" else None,
             "tau": self.tau if self.halting_mode == "cdb" else None,
             "r_max": self.r_max if self.halting_mode == "cdb" else None,
@@ -320,7 +317,11 @@ class LoopedTFHarnessLM(LM):
         for step_idx in range(self.r_max):
             depth = step_idx + 1
             s = self.model.core_step(s, e, step_idx=step_idx)
-            curr_logits = self.model.run_logit_lens(s)
+            curr_logits = (
+                self.model.run_logit_lens(s)
+                if self.halting_probe == "logit_lens"
+                else self.model.run_coda(s)
+            )
 
             if prev_logits is not None:
                 kl = compute_step_kl(curr_logits, prev_logits)
@@ -518,7 +519,11 @@ class LoopedTFHarnessLM(LM):
                 kv_cache=kv_cache,
                 cache_slot_indices=slot_t,
             )
-            curr_logits = self.model.run_logit_lens(s)
+            curr_logits = (
+                self.model.run_logit_lens(s)
+                if self.halting_probe == "logit_lens"
+                else self.model.run_coda(s, position_ids=pos_1d)
+            )
             if prev_logits is not None:
                 kl = compute_step_kl(curr_logits, prev_logits)
                 if depth >= self.r_min:
@@ -698,7 +703,7 @@ class LoopedTFHarnessLM(LM):
             r_min=self.r_min,
             r_max=self.r_max,
             kv_cache_mode=self.kv_cache_mode,
-            halting_probe="logit_lens",
+            halting_probe=self.halting_probe,
             use_kv_cache=True,
             max_seq_len=self.max_length,
         )

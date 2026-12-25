@@ -408,8 +408,10 @@ class PreludeCoreCodaLM(nn.Module):
                 nn.init.normal_(block.mlp.down_proj.weight, mean=0.0, std=0.02 * residual_scale)
 
         # Core blocks use SandwichNorm, where norm_post washes out sublayer weight scaling;
-        # place residual scaling on norm_post.weight so Core step RMS (~0.02) matches Prelude/Coda.
-        core_post_scale = 0.02 / math.sqrt(2.0 * max(1, self.config.core_layers))
+        # place residual scaling on norm_post.weight so Core step RMS matches Prelude/Coda.
+        core_post_scale = self.config.core_norm_post_init_scale / math.sqrt(
+            2.0 * max(1, self.config.core_layers)
+        )
         for block in self.core:
             assert isinstance(block, TransformerBlock)
             nn.init.constant_(block.attn_block.norm_post.weight, core_post_scale)

@@ -205,6 +205,11 @@ def main() -> None:
     parser.add_argument("--muon-momentum", type=float, default=0.95)
     parser.add_argument("--muon-ns-steps", type=int, default=5)
     parser.add_argument("--muon-weight-decay", type=float, default=None)
+    parser.add_argument("--prelude-layers", type=int, default=2)
+    parser.add_argument("--core-layers", type=int, default=4)
+    parser.add_argument("--coda-layers", type=int, default=2)
+    parser.add_argument("--core-norm-post-init", type=float, default=0.02)
+    parser.add_argument("--core-norm-post-lr-mult", type=float, default=1.0)
 
     args = parser.parse_args()
 
@@ -221,9 +226,9 @@ def main() -> None:
         n_heads=4,
         n_kv_heads=2,
         mlp_hidden_dim=688,
-        prelude_layers=2,
-        core_layers=4,
-        coda_layers=2,
+        prelude_layers=args.prelude_layers,
+        core_layers=args.core_layers,
+        coda_layers=args.coda_layers,
         max_seq_len=max(256, args.seq_len),
         rope_theta=10000.0,
         rms_norm_eps=1.0e-6,
@@ -247,6 +252,7 @@ def main() -> None:
     _set_if_field(model_cfg, "use_mtp", args.mtp)
     if args.mtp:
         _set_if_field(model_cfg, "mtp_loss_weight", args.mtp_weight)
+    _set_if_field(model_cfg, "core_norm_post_init_scale", args.core_norm_post_init)
 
     train_cfg = TrainConfig(
         batch_size=args.batch_size,
@@ -275,6 +281,7 @@ def main() -> None:
         _set_if_field(train_cfg, "muon_momentum", args.muon_momentum)
         _set_if_field(train_cfg, "muon_ns_steps", args.muon_ns_steps)
         _set_if_field(train_cfg, "muon_weight_decay", args.muon_weight_decay)
+    _set_if_field(train_cfg, "core_norm_post_lr_mult", args.core_norm_post_lr_mult)
 
     _seed_all(args.seed)
     torch._dynamo.reset()
@@ -404,6 +411,16 @@ def main() -> None:
     recompile_details = dict(torch._dynamo.utils.counters["recompiles"])
 
     # Multi-depth validation & contraction diagnostics (eval does not use compiled training graphs' guards).
+    core_np_weights = torch.cat(
+        [
+            t.detach().float().reshape(-1)
+            for b in model.core
+            for t in (b.attn_block.norm_post.weight, b.mlp_block.norm_post.weight)
+        ]
+    )
+    core_norm_post_rms = float(core_np_weights.pow(2).mean().sqrt().item())
+    core_norm_post_mean = float(core_np_weights.abs().mean().item())
+
     eval_metrics = evaluate_contraction_and_depths(
         model=model,
         val_batches=val_batches,
@@ -442,7 +459,14 @@ def main() -> None:
             "use_stateloop": args.stateloop,
             "use_mtp": args.mtp,
             "optimizer": args.optimizer,
+            "prelude_layers": args.prelude_layers,
+            "core_layers": args.core_layers,
+            "coda_layers": args.coda_layers,
+            "core_norm_post_init_scale": args.core_norm_post_init,
+            "core_norm_post_lr_mult": args.core_norm_post_lr_mult,
         },
+        "core_norm_post_rms": core_norm_post_rms,
+        "core_norm_post_mean": core_norm_post_mean,
         "final_train_loss": float(last_loss),
         "val_ppl_r4": float(eval_metrics["val_ppl_r4"]),
         "val_ppl_r8": float(eval_metrics["val_ppl_r8"]),
@@ -478,6 +502,7 @@ def main() -> None:
         f"r16={record['val_ppl_r16']:.2f} r32={record['val_ppl_r32']:.2f} "
         f"r64={record['val_ppl_r64']:.2f} | "
         f"gain={depth_gain:+.2f} extrap={extrap_64_vs_32:+.2f} | "
+        f"np_rms={core_norm_post_rms:.4f} | "
         f"{tok_per_sec:,.0f} tok/s | vram={peak_vram_mb:.1f}MB | "
         f"recompiles={recompiles} | warns={record['warnings']}"
     )

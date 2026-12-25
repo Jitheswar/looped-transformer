@@ -173,7 +173,7 @@ class ContinuousDepthBatcher:
         r_min: int | None = None,
         r_max: int | None = None,
         kv_cache_mode: str | None = None,
-        halting_probe: str = "logit_lens",
+        halting_probe: str = "coda",
         use_kv_cache: bool = True,
         max_seq_len: int | None = None,
     ) -> None:

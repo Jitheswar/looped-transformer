@@ -75,6 +75,7 @@ def _render_pareto_report(
     limit: int | float | None,
     dtype: str,
     kv_cache_mode: str,
+    halting_probe: str,
     runs: list[dict[str, Any]],
 ) -> str:
     # Determine consistent primary metric column per task across all runs.
@@ -107,6 +108,7 @@ def _render_pareto_report(
         f"- **Limit**: `{limit}`",
         f"- **Dtype**: `{dtype}`",
         f"- **KV Cache Mode**: `{kv_cache_mode}`",
+        f"- **Halting Probe**: `{halting_probe}`",
         "",
         "| " + " | ".join(headers) + " |",
         "| " + " | ".join(sep) + " |",
@@ -223,12 +225,24 @@ def main() -> None:
         help="Output directory for sweep_results.json and pareto_report.md.",
     )
     parser.add_argument("--dtype", type=str, default="bfloat16", choices=["bfloat16", "float32"])
-    parser.add_argument("--tokenizer", type=str, default="gpt2")
+    parser.add_argument(
+        "--tokenizer",
+        type=str,
+        default="gpt2",
+        help="Tokenizer spec: 'hf:/path/to/tokenizer.json', tiktoken encoding (e.g. 'gpt2'), or 'byte'.",
+    )
     parser.add_argument(
         "--kv-cache-mode",
         type=str,
         default="recycled",
         choices=["recycled", "copy_on_exit"],
+    )
+    parser.add_argument(
+        "--halting-probe",
+        type=str,
+        default="coda",
+        choices=["coda", "logit_lens"],
+        help="Halting probe used in CDB adaptive halting mode.",
     )
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--device", type=str, default=None)
@@ -261,6 +275,7 @@ def main() -> None:
             tau=spec.tau if spec.tau is not None else 5.0e-4,
             r_max=spec.r_max if spec.r_max is not None else args.r_max,
             kv_cache_mode=args.kv_cache_mode,
+            halting_probe=args.halting_probe,
             batch_size=args.batch_size,
             device=args.device,
         )
@@ -306,6 +321,7 @@ def main() -> None:
         "dtype": args.dtype,
         "tokenizer": args.tokenizer,
         "kv_cache_mode": args.kv_cache_mode,
+        "halting_probe": args.halting_probe,
         "runs": run_records,
     }
     json_path = out_dir / "sweep_results.json"
@@ -320,6 +336,7 @@ def main() -> None:
         limit=limit_val,
         dtype=args.dtype,
         kv_cache_mode=args.kv_cache_mode,
+        halting_probe=args.halting_probe,
         runs=run_records,
     )
     md_path = out_dir / "pareto_report.md"

@@ -11,6 +11,7 @@ from .checkpoint import (
 )
 from .config import LoopedTransformerConfig, TrainConfig, load_yaml_config
 from .data import MemmapShardDataset, has_split, load_data_meta
+from .decontaminate import DecontaminationIndex, build_decontamination_index
 from .halting import (
     AdaptiveHaltingOutput,
     CDBRequest,
@@ -30,6 +31,7 @@ from .model import ModelOutput, PreludeCoreCodaLM
 from .norms import RMSNorm, SandwichNorm
 from .optim import HybridMuonAdamW, build_optimizer
 from .stateloop import StateLoopCell
+from .tokenizer import LoopedTokenizer
 from .telemetry import (
     TelemetryLogger,
     check_contraction_health,
@@ -45,9 +47,11 @@ __all__ = [
     "CDBResult",
     "ContinuousDepthBatcher",
     "CopyOnExitCache",
+    "DecontaminationIndex",
     "ExactDepthCache",
     "GQAAttention",
     "HybridMuonAdamW",
+    "LoopedTokenizer",
     "LoopedTransformerConfig",
     "MemmapShardDataset",
     "ModelOutput",
@@ -63,6 +67,7 @@ __all__ = [
     "TransformerBlock",
     "adaptive_halting_step",
     "apply_rotary_emb",
+    "build_decontamination_index",
     "build_optimizer",
     "capture_rng_state",
     "check_contraction_health",

@@ -41,6 +41,7 @@ class LoopedTransformerConfig:
     use_mtp: bool = False
     mtp_loss_weight: float = 0.3
     init_state_scale: float = 1.0
+    core_norm_post_init_scale: float = 0.02
 
     # Recurrence & TBPTT
     r_min: int = 1
@@ -103,6 +104,10 @@ class LoopedTransformerConfig:
             raise ValueError(f"cdb_min_batch must be >= 1, got {self.cdb_min_batch}")
         if self.init_state_scale <= 0.0:
             raise ValueError(f"init_state_scale must be > 0.0, got {self.init_state_scale}")
+        if self.core_norm_post_init_scale <= 0.0:
+            raise ValueError(
+                f"core_norm_post_init_scale must be > 0.0, got {self.core_norm_post_init_scale}"
+            )
         if self.stateloop_dim_ratio <= 0.0:
             raise ValueError(
                 f"stateloop_dim_ratio must be > 0.0, got {self.stateloop_dim_ratio}"
@@ -200,6 +205,7 @@ class TrainConfig:
     muon_momentum: float = 0.95
     muon_ns_steps: int = 5
     muon_weight_decay: float | None = None
+    core_norm_post_lr_mult: float = 1.0
 
     def __post_init__(self) -> None:
         if self.batch_size < 1:
@@ -239,6 +245,10 @@ class TrainConfig:
             raise ValueError(f"muon_ns_steps must be >= 1, got {self.muon_ns_steps}")
         if self.muon_weight_decay is not None and self.muon_weight_decay < 0.0:
             raise ValueError(f"muon_weight_decay must be >= 0, got {self.muon_weight_decay}")
+        if self.core_norm_post_lr_mult <= 0.0:
+            raise ValueError(
+                f"core_norm_post_lr_mult must be > 0, got {self.core_norm_post_lr_mult}"
+            )
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> TrainConfig:
