@@ -26,6 +26,13 @@
 
 ## Phase 6 — 1.1B Pretraining & Mid-Training (`configs/prod_1b.yaml`)
 
+**Staged Dataset Strategy (Stages 1–2)**
+1. **Stage 1 — Base Pretraining (85–90% of `prod_1b` token budget):**
+   - Do NOT replace broad web data with narrow "quality-only" sets from Step 0 (avoids style overfitting and world-knowledge gaps).
+   - Use a high-quality filtered web backbone (research best from internet at that time) blended with clean code and math corpora (~60–70% filtered web, ~20–25% code, ~10–15% math/stem) to build broad fluency and world knowledge.
+2. **Stage 2 — Mid-Training / Annealing (Final 10–15% of `prod_1b` tokens during LR decay):**
+   - Swap to **strictly highest-quality sets** (curated textbooks, clean math/code, synthetic reasoning traces, and high-signal technical data) while decaying the learning rate to sharpen reasoning and benchmark performance without losing general fluency.
+
 **Tasks**
 - [ ] Add WSD LR schedule (`lr_schedule: "wsd"`: linear warmup → constant stable LR → configurable decay) in `src/looped_tf/config.py` and `scripts/train.py` (enables pause/eval/budget extension or MoE upcycling).
 - [ ] Optimizer safety (`src/looped_tf/optim.py`): verify `HybridMuonAdamW` uses Moonlight shape-adjusted RMS scaling (`0.2 · √max(A, B)`) with decoupled weight decay.
@@ -41,6 +48,9 @@
 ## Phase 7 — Post-Training Stack (1.1B)
 
 ### 7A — Grounded, Tool-Use & Abstention SFT (`src/looped_tf/chat_template.py`, `src/looped_tf/sft_data.py`, `scripts/sft.py`, `configs/sft_prod.yaml`)
+
+**Staged Dataset Strategy (Stage 3 — SFT, `scripts/sft.py`)**
+- Strictly ultra-clean, zero-filler demonstrations: multi-turn chat, `<|think|>` reasoning traces, grounded/tool-use demonstrations (with tool-output loss masking), and ~5–10% calibrated abstention examples.
 
 **Tasks**
 - [ ] Add structured tool-call/tool-response formatting (`<|tool_call|>` / `<|tool_response|>` or ChatML `tool` role); mask all tool-response tokens with `labels = -100`.
