@@ -106,6 +106,10 @@
   - **Difficulty-aware curriculum**: before RL, estimate each training prompt's pass rate `p_0` with the Phase 7A SFT checkpoint (`K` samples at the default depth, decontaminated train split only), and route harder prompts (lower `p_0`) to deeper loop budgets (e.g. tiers `r ∈ {4, 16, 32, 64}`).
   - **Shallow-heavy rollout mix**: keep the per-batch tier ratio shallow-heavy (e.g. `4:1:1:1` shallow-to-deep) to keep rollout generation throughput high. Log per-tier pass rate, reward, and rollout tok/s, and refresh `p_0` periodically as the policy improves.
   - Depth is **assigned by the curriculum, never rewarded or penalized**, which keeps the Unpenalized CoT rule below intact.
+- [ ] **RLTT — Rewarding Latent Thought Trajectories (`arXiv:2602.10520`, post-pilot RLVR upgrade candidate)**: used alongside DAPO / Dr. GRPO and the difficulty-aware loop routing above. Assign RL credit across the **intermediate latent loop trajectory** rather than only the final loop's output, to stabilize monotonic convergence over loop steps and improve accuracy at every loop budget.
+  - **VRAM trade-off**: per-loop log-probs make memory grow linearly with loop count, which lowers the maximum packed sequence length per GPU. The paper reports this is offset by `~10%` shorter responses and faster total RL wall-time; measure both on `3× A100-80GB` before adopting.
+  - **Contracts**: per-loop log-probs are read through the locked `halting_probe="coda"` path at the same replayed `r_prompt` for `π_old` / `π_θ` / `π_ref` (`π_θ / π_old == 1.0` at step 0 for every loop index). Credit is outcome-based only: the Unpenalized CoT rule below still holds (no penalty on `<|think|>` content or on depth `r_t`).
+  - Gate (opt-in, ablated vs. the same DAPO / Dr. GRPO objective without RLTT): accuracy at every routed depth tier is equal or better on held-out `gsm8k` / `MATH`, per-loop accuracy is non-decreasing in loop index, and peak VRAM and max packed sequence length are reported.
 - [ ] Deterministic verifiers in `src/looped_tf/verifiers.py`: math (`sympy` + boxed extraction), code (sandboxed Python + timeouts + unit tests), tool use (strict JSON/schema validation).
 - [ ] **Unpenalized CoT (Mandatory)**: score final answer after `<|/think|>` only; never attach length/style/monitor penalties to `<|think|>...<|/think|>` or penalize CDB exit depth `r_t`.
 - [ ] **Calibration Reward & Malformed Output Handling** (avoiding 1.1B abstention collapse):
@@ -176,7 +180,7 @@
 
 ## Future v2 Architecture Backlog *(ideas only — not scheduled, not part of v1 phases)*
 
-- [ ] **Recurrent Looped Transformer (RLT, `arXiv:2610.07591`)**: chunked causal encoder / recurrent decoder feedback (`B = 4`). Logged strictly as a v2 idea, only if we ever explore **cross-token recurrence** beyond per-token depth looping. It changes the token-parallel causal training contract, so it would need its own design review against flat-VRAM TBPTT and the Frozen Invariants. Not to be confused with the Rectified Looped Transformer listed under Literature Rejections in `AGENTS.md` Section 6.
+- *(No active items.)* Recurrent Looped Transformer (`arXiv:2610.07591`) was dropped from this backlog: matched LM ablations show worse language-modeling perplexity at `~19–20×` higher GPU-hours, because its per-token sequential decoding cannot be batched. This is unrelated to the Rectified Looped Transformer (`arXiv:2611.16265`).
 
 ## Agent Operating Rules
 
