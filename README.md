@@ -84,11 +84,11 @@ Exact unique parameter counts computed with `PreludeCoreCodaLM.num_parameters()`
 
 ## Experimental Results & Engineering Highlights
 
-All numbers below are from local verification runs (primarily RTX 3050 6GB GPU and 16-core CPU) recorded in `docs/`. Pretraining runs on 3x A100-80GB have not yet executed; HPC numbers in the scaling section are analytical estimates calibrated against local GPU measurements.
+All numbers below are from local verification runs (primarily a single 6 GB consumer GPU and a 16-core CPU) recorded in `docs/`. Pretraining runs on the reference multi-GPU setup (3 GPUs × 80 GB) have not yet executed; numbers in the scaling section are analytical estimates calibrated against local GPU measurements.
 
 ### 1. WikiText-103 Controlled Ablations ([`docs/ABLATION_RESULTS.md`](docs/ABLATION_RESULTS.md))
 
-Conditions: RTX 3050 6GB, `2-4-2`, `d_model=256`, `vocab_size=50304` (GPT-2 BPE), `tie_word_embeddings=True`, `r_min=2`, `r_max=32`, `r_mean=12.0`, `k_bptt=8`, `aux_w=0.1`, `bf16` + module-level `torch.compile`, `2,048,000` tokens (`500` steps, `B=8`, `ga=2`, `T=256`), `seed=42`. All 8 runs logged `0` training recompiles and `0` contraction warnings.
+Conditions: single 6 GB consumer GPU, `2-4-2`, `d_model=256`, `vocab_size=50304` (GPT-2 BPE), `tie_word_embeddings=True`, `r_min=2`, `r_max=32`, `r_mean=12.0`, `k_bptt=8`, `aux_w=0.1`, `bf16` + module-level `torch.compile`, `2,048,000` tokens (`500` steps, `B=8`, `ga=2`, `T=256`), `seed=42`. All 8 runs logged `0` training recompiles and `0` contraction warnings.
 
 | Run | Params | `ppl r=32` | Depth Gain (`r4 - r32`) | Extrap (`r64 - r32`) | Throughput (tok/s) | Peak VRAM (MB) | Decision |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
@@ -117,9 +117,9 @@ Starting from `combined_plus_qknorm` on the same WikiText-103 2M-token benchmark
 
 Primary kept wins: Core `SandwichNorm.norm_post.weight = 0.02 / sqrt(2 * core_layers)` (`509.58 -> 392.90` PPL), Muon RMS scale `0.2 -> 0.5 * sqrt(max(r, c))` (`392.90 -> 376.68` PPL), Triton in-place chunked `lm_head + CE` (`-2,020.3 MB` VRAM, `+24.6%` tok/s), identity-contractive adapter `[0.5*I, 0.5*I]` (`377.08 -> 374.80` PPL), `CopyOnExitCache.reset()` `v_scratch.zero_()` fix, FSDP Muon empty-shard/bf16 hardening, native SDPA `enable_gqa`, and CDB `active_prev_log_p` caching (`1.38x` KL step at `V=50304`).
 
-### 3. Five-Track Systems Optimization & HPC Hardening ([`docs/SWARM_OPT_LOG.md`](docs/SWARM_OPT_LOG.md))
+### 3. Five-Track Systems Optimization & Reliability Hardening ([`docs/SWARM_OPT_LOG.md`](docs/SWARM_OPT_LOG.md))
 
-Measured on RTX 3050 6GB (`PyTorch 2.16.0+cu132`, `Triton 3.9.0`, `Python 3.12.16`) under zero-math-drift parity; verified by `128 passed, 0 failed` (`148.84s`, `0` `recompile_limit` warnings):
+Measured on a single 6 GB consumer GPU (`PyTorch 2.16.0+cu132`, `Triton 3.9.0`, `Python 3.12.16`) under zero-math-drift parity; verified by `128 passed, 0 failed` (`148.84s`, `0` `recompile_limit` warnings):
 
 | Track | Key Changes | Measured Outcome |
 | --- | --- | --- |
@@ -127,7 +127,7 @@ Measured on RTX 3050 6GB (`PyTorch 2.16.0+cu132`, `Triton 3.9.0`, `Python 3.12.1
 | `hotloop-optim` | Deferred `.item()`/`asst_frac` across `grad_accum`; bucketed `_foreach_add_` + `_fused_adamw_` in `HybridMuonAdamW`; NS5 row-major ping-pong scratch + `all_gather_into_tensor` | Non-logging GPU syncs: `13 -> 1` (`train.py ga=4`, `-92.3%`), `2 -> 1` (`sft.py`, `-50%`); AdamW group `2.85x` (`20.01 -> 7.03 ms`, `0` allocs), total Muon+AdamW `-13.4%`; NS5 allocs `-42.9%` (`0.00e+00` diff) |
 | `dataloader-io` | Single pinned `uint16`/`uint32` host buffer + 1x async DMA + GPU `.to(torch.long)` in `MemmapShardDataset`; ChatML boundary cache + Rayon `encode_batch(chunk=64)`; pinned `(2, B, T)` `SFTBatchLoader` | Memmap fetch: `3.11x–3.82x` (`pilot_150m`), `1.54x–2.15x` (`prod_1b`), `8x` fewer PCIe bytes; `pack_chat_examples`: `4.64x` (`83.37 -> 17.98 ms`); `SFTBatchLoader`: `3.90x` (`11.15 -> 2.86 ms/batch`), resume skip `4.46x` |
 | `cdb-serving` | Reuse `coda` probe logits on exit; CPU-mirrored CDB metadata; zero-copy `B=1, q=1` `RecycledFinalStateCache` slice view (`mask=None`); incremental UTF-8 decode & 1-sync `top_p` | `RecycledFinalStateCache.update`: `2.01x` (`59.97 -> 29.90 us/call`); `bench_cdb`: `1.36x` (`1,781.8 -> 2,429.3 tok/s`, `3.29x` vs fixed `r=32` baseline*, `acc=1.0000`); serving decode `V=50304`: `1.50x–1.71x` (`47.7 -> 81.7` / `91.3 -> 136.5 tok/s`) |
-| `hpc-reliability` | Atomic fsynced checkpoint swap with `.old_step_*` rollback; `check_checkpoint_finite`; `NonFiniteTracker`; strict RFC 8259 JSON telemetry; `prod_1b` `checkpoint_interval: 1000 -> 100` | Verified by `tests/test_opt_hpc.py` (6/6), `tests/test_preemption.py` (4/4), and `launch_hpc.sh --dry-run` across `pilot`, `prod`, and `sft` |
+| `reliability` | Atomic fsynced checkpoint swap with `.old_step_*` rollback; `check_checkpoint_finite`; `NonFiniteTracker`; strict RFC 8259 JSON telemetry; `prod_1b` `checkpoint_interval: 1000 -> 100` | Verified by `tests/test_opt_hpc.py` (6/6), `tests/test_preemption.py` (4/4), and `launch_hpc.sh --dry-run` across `pilot`, `prod`, and `sft` |
 
 \* **CDB benchmark caveats**: The `3.29x` historical speedup (and the fresh `2.76x` run after hardening `scripts/bench_cdb.py --verify`: fixed `r=32` `817.51 tok/s` vs CDB `2,253.10 tok/s`, mean depth `5.28` — easy `2.06`, hard `8.49`, `acc=1.0000`, `0` padded core slots, `CopyOnExitCache` multi-pos `seq_len=6` `max_diff=0.000000`, `committed_kv_ok=True`) compares adaptive CDB against a **fixed-depth `r_max=32` baseline** on a synthetic 50/50 easy/hard (`tok % 16` / `16 + tok % 16`) workload that is **solvable at fixed depth `r=2`** (evaluating `position=0` throughput; multi-position `commit_exit` integrity is verified separately). It demonstrates adaptive-batching mechanics and savings relative to `r_max`, not a speedup relative to the minimum fixed depth required for the task. In dense `eval_adapter.py` loglikelihood CDB sweeps, `get_eval_stats()` reports both exit depth (`mean_depth` / `mean_exit_depth`) and actual executed Core steps (`mean_executed_steps` / `total_executed_steps` / `total_batch_executed_steps`).
 
@@ -274,13 +274,13 @@ python scripts/bench_cdb.py --verify
 
 ---
 
-## Scaling & 3x A100-80GB HPC Training
+## Scaling & Multi-GPU Distributed Training
 
 Full pre-flight analysis and preemption drill results are documented in [`docs/HPC_PREFLIGHT.md`](docs/HPC_PREFLIGHT.md).
 
 ### Analytical VRAM & Runtime Estimates (`scripts/calc_hpc_batch.py`)
 
-Modeled for 3x NVIDIA A100-80GB under FSDP1 `FULL_SHARD`, `bfloat16`, Core activation checkpointing, `k_bptt=8`, Triton chunked CE (`chunk_size=1024`), `no_sync()` gradient accumulation, `2.5 GiB + 12%` allocator/runtime overhead, and `2,980,000,271` training tokens (`data/pilot_mix_shards`) at 35% MFU (computed in GiB, labeled GB by the script):
+Modeled for a reference multi-GPU setup of 3 GPUs × 80 GB under FSDP1 `FULL_SHARD`, `bfloat16`, Core activation checkpointing, `k_bptt=8`, Triton chunked CE (`chunk_size=1024`), `no_sync()` gradient accumulation, `2.5 GiB + 12%` allocator/runtime overhead, and `2,980,000,271` training tokens (`data/pilot_mix_shards`) at 35% MFU (computed in GiB, labeled GB by the script):
 
 | Config | Unique Params | `mb` / `ga` / `seq` | Global Batch (tok/step) | Total Steps | Est. Peak VRAM / GPU | Free Headroom | Next `2x mb` VRAM | Est. Wall Time (35% MFU) |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -290,16 +290,20 @@ Modeled for 3x NVIDIA A100-80GB under FSDP1 `FULL_SHARD`, `bfloat16`, Core activ
 ### Launch & Verification Commands
 
 ```bash
-# Recompute analytical VRAM breakdown for target GPU count / memory
-python scripts/calc_hpc_batch.py --world-size 3 --gpu-vram-gb 80
+# Recompute the analytical VRAM breakdown for your GPU count / per-GPU memory
+# (the table above uses --world-size 3 --gpu-vram-gb 80)
+python scripts/calc_hpc_batch.py --world-size <num_gpus> --gpu-vram-gb <gpu_vram_gb>
+
+# NPROC_PER_NODE sets the number of GPUs (default 3). The configs' micro-batch / grad_accum
+# are sized for 3 GPUs, so global tokens/step scale with this value; adjust grad_accum to match.
 
 # Validate pre-flight artifacts (data_dir/meta.json, tokenizer, config) without launching
-./scripts/launch_hpc.sh pilot --dry-run
+NPROC_PER_NODE=<num_gpus> ./scripts/launch_hpc.sh pilot --dry-run
 
-# Launch 3x A100-80GB FSDP training (auto-resumes via --resume auto on restart)
-./scripts/launch_hpc.sh pilot
-./scripts/launch_hpc.sh prod
-./scripts/launch_hpc.sh sft checkpoints/pilot_150m
+# Launch multi-GPU FSDP training on the available GPUs (auto-resumes via --resume auto on restart)
+NPROC_PER_NODE=<num_gpus> ./scripts/launch_hpc.sh pilot
+NPROC_PER_NODE=<num_gpus> ./scripts/launch_hpc.sh prod
+NPROC_PER_NODE=<num_gpus> ./scripts/launch_hpc.sh sft checkpoints/pilot_150m
 
 # Verify 2-GPU FSDP + DCP checkpoint/resume end-to-end (exits 0 with [SKIP] if <2 GPUs)
 ./scripts/verify_multigpu_fsdp.sh
@@ -317,8 +321,8 @@ python scripts/calc_hpc_batch.py --world-size 3 --gpu-vram-gb 80
 ```text
 .
 ├── configs/                 # Model, pretraining, data-mix, and SFT YAML configs
-├── docs/                    # Architecture dossier, ablations, optimization, tokenizer & HPC logs
-├── scripts/                 # Training, SFT, data prep, tokenizer, eval, serving & HPC launchers
+├── docs/                    # Architecture dossier, ablations, optimization, tokenizer & pre-flight logs
+├── scripts/                 # Training, SFT, data prep, tokenizer, eval, serving & multi-GPU launchers
 ├── src/looped_tf/           # Core Python package (model, halting, kv_cache, optim, checkpoint, data, eval)
 ├── tests/                   # 171 core + 78 Pass-1 audit (249 pre-Pass-2) + Pass-2 audit pytest tests
 ├── tokenizers/looped_50k/   # Committed 50,304-vocab ByteLevel BPE tokenizer + metadata
@@ -339,8 +343,8 @@ All documentation links use repository-relative paths:
 | [`docs/OPTIMIZATION_LOG.md`](docs/OPTIMIZATION_LOG.md) | 15-iteration optimization hill-climb (8 kept wins, 7 reverts) across quality, VRAM, throughput, and CDB |
 | [`docs/REASONING_DEPTH_REPORT.md`](docs/REASONING_DEPTH_REPORT.md) | Synthetic `Z_16` modular chain & pointer chasing depth extrapolation, KV-cache audit, halting probe lock, and core-bypass ablations |
 | [`docs/TOKENIZER_OPT_LOG.md`](docs/TOKENIZER_OPT_LOG.md) | `looped_50k` pre-tokenizer/mix ablations, non-digit compression vs `gpt2`/`cl100k_base`, and `encode_batch` throughput |
-| [`docs/HPC_PREFLIGHT.md`](docs/HPC_PREFLIGHT.md) | 3x A100-80GB VRAM modeling, locked `pilot_150m` / `prod_1b` configs, and `SIGTERM` auto-resume verification |
-| [`docs/SWARM_OPT_LOG.md`](docs/SWARM_OPT_LOG.md) | 5-track parallel optimization & reliability hardening log (compile/Triton, hotloop/Muon, dataloader, CDB/serving, HPC safety) |
+| [`docs/HPC_PREFLIGHT.md`](docs/HPC_PREFLIGHT.md) | Reference 3-GPU × 80 GB VRAM modeling, locked `pilot_150m` / `prod_1b` configs, and `SIGTERM` auto-resume verification |
+| [`docs/SWARM_OPT_LOG.md`](docs/SWARM_OPT_LOG.md) | 5-track parallel optimization & reliability hardening log (compile/Triton, hotloop/Muon, dataloader, CDB/serving, checkpoint & telemetry safety) |
 | [`AGENTS.md`](AGENTS.md) | Engineering manual for contributors and coding agents: codebase map, systems invariants, verified commands, and known footguns |
 
 ---
