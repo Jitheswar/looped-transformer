@@ -312,6 +312,38 @@ def _measure_isolation(tok: LoopedTokenizer, text: str, target: str) -> tuple[in
     return isolated, total
 
 
+def _build_gpt2_unicode_to_byte() -> dict[str, int]:
+    bs = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(ord("¡"), ord("¬") + 1))
+        + list(range(ord("®"), ord("ÿ") + 1))
+    )
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {chr(c): b for b, c in zip(bs, cs)}
+
+
+_GPT2_UNICODE_TO_BYTE: dict[str, int] = _build_gpt2_unicode_to_byte()
+
+
+def _token_raw_byte_len(tok: LoopedTokenizer, tid: int, piece: str) -> int:
+    """Return exact raw byte length of a single token without U+FFFD replacement inflation."""
+    if tok.backend == "byte":
+        return 1 if 0 <= tid <= 255 else 0
+    if tok.backend == "tiktoken" and tok._tiktoken is not None:
+        return len(tok._tiktoken.decode_single_token_bytes(tid))
+    if tok.backend == "hf" and tok._hf is not None:
+        tok_str = tok._hf.id_to_token(tid)
+        if tok_str is not None and all(ch in _GPT2_UNICODE_TO_BYTE for ch in tok_str):
+            return len(tok_str)
+    return len(piece.encode("utf-8"))
+
+
 def evaluate_compression(
     tok: LoopedTokenizer,
     slices: dict[str, list[str]],
@@ -324,26 +356,37 @@ def evaluate_compression(
     total_words_all = 0
     macro_bpt_sum = 0.0
     macro_tpw_sum = 0.0
+    token_info_cache: dict[int, tuple[bool, int]] = {}
 
     for domain, docs in slices.items():
         n_bytes = sum(len(d.encode("utf-8")) for d in docs)
         n_words = sum(len(d.split()) for d in docs)
-        n_digit_bytes = sum(1 for d in docs for ch in d if ch.isdigit())
-        n_nondigit_bytes = n_bytes - n_digit_bytes
+        n_digit_bytes = sum(len(ch.encode("utf-8")) for d in docs for ch in d if ch.isdigit())
         if hasattr(tok, "encode_batch"):
             encoded = tok.encode_batch(docs)
         else:
             encoded = [tok.encode(d) for d in docs]
         n_tokens = sum(len(ids) for ids in encoded)
         n_digit_tokens = 0
+        n_nondigit_tokens_raw = 0
+        n_nondigit_bytes = 0
         for ids in encoded:
             for tid in ids:
-                piece = tok.decode([tid], skip_special_tokens=False)
-                if any(ch.isdigit() for ch in piece):
+                cached = token_info_cache.get(tid)
+                if cached is None:
+                    piece = tok.decode([tid], skip_special_tokens=False)
+                    has_digit = any(ch.isdigit() for ch in piece)
+                    byte_len = 0 if has_digit else _token_raw_byte_len(tok, tid, piece)
+                    cached = (has_digit, byte_len)
+                    token_info_cache[tid] = cached
+                has_digit, byte_len = cached
+                if has_digit:
                     n_digit_tokens += 1
-        n_nondigit_tokens = max(1, n_tokens - n_digit_tokens)
+                else:
+                    n_nondigit_tokens_raw += 1
+                    n_nondigit_bytes += byte_len
         bpt = n_bytes / max(1, n_tokens)
-        nondigit_bpt = n_nondigit_bytes / n_nondigit_tokens
+        nondigit_bpt = n_nondigit_bytes / max(1, n_nondigit_tokens_raw)
         tpw = n_tokens / max(1, n_words)
         per_domain[domain] = {
             "docs": len(docs),
@@ -353,7 +396,7 @@ def evaluate_compression(
             "words": n_words,
             "tokens": n_tokens,
             "digit_tokens": n_digit_tokens,
-            "non_digit_tokens": n_nondigit_tokens,
+            "non_digit_tokens": n_nondigit_tokens_raw,
             "bytes_per_token": round(bpt, 4),
             "non_digit_bytes_per_token": round(nondigit_bpt, 4),
             "tokens_per_word": round(tpw, 4),
@@ -546,7 +589,7 @@ def evaluate_hygiene(tok: LoopedTokenizer) -> dict[str, Any]:
     for sp, expected_id in EXPECTED_SPECIAL_TOKENS.items():
         actual_id = tok._hf.token_to_id(sp)
         special_map[sp] = actual_id
-        encoded_ids = tok.encode(sp)
+        encoded_ids = tok.encode(sp, allow_special=True)
         if actual_id != expected_id or encoded_ids != [expected_id]:
             special_ok = False
 

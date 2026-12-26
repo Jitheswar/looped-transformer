@@ -116,7 +116,7 @@ def _ddp_worker_body(
         r, aux_j = sample_depth_distributed(cfg, generator=depth_gen)
         opt.zero_grad(set_to_none=True)
         out = tbptt_forward_and_loss(
-            model=model.module,
+            model=model,  # type: ignore[arg-type]
             input_ids=x_local,
             labels=y_local,
             config=cfg,
@@ -126,11 +126,6 @@ def _ddp_worker_body(
             init_state=s0_local,
         )
         out.loss.backward()
-        # Trigger DDP gradient all-reduce on base_model parameters.
-        for p in model.module.parameters():
-            if p.grad is not None:
-                dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
-                p.grad.div_(world_size)
         opt.step()
 
         loss_mean = out.loss.detach().clone()

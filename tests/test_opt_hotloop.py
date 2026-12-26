@@ -151,8 +151,9 @@ def test_train_and_sft_zero_grad_set_to_none_and_nonfinite_guard() -> None:
     assert "NonFiniteTracker" in train_src and "NonFiniteCheckpointError" in train_src
     assert "NonFiniteTracker" in sft_src and "NonFiniteCheckpointError" in sft_src
     assert "if nan_abort:" in train_src and "raise RuntimeError" in train_src
+    assert "if nan_abort:" in sft_src and "raise RuntimeError" in sft_src
     assert "if not preempted_stop:" in train_src
-    assert "if not preempted_stop and not nan_abort:" in sft_src
+    assert "if not preempted_stop:" in sft_src
 
 
 def test_train_py_no_sync_wraps_grad_accum_and_skips_nan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -305,3 +306,67 @@ def test_sample_depths_distributed_single_broadcast(monkeypatch: pytest.MonkeyPa
         assert bcast_calls == 1, f"Expected 1 broadcast for 6 micro-steps, got {bcast_calls}"
     finally:
         dist.destroy_process_group()
+
+
+def _sample_depths_2rank_worker(
+    rank: int, world_size: int, port: int, cfg: LoopedTransformerConfig, out_list
+) -> None:
+    import os
+    import torch.distributed as dist
+    from looped_tf.sampling import sample_depths_distributed
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(backend="gloo", init_method="env://", rank=rank, world_size=world_size)
+    try:
+        # Deliberately distinct RNG seeds per rank; rank 0 must dictate both ranks.
+        gen = torch.Generator().manual_seed(123 + rank * 999)
+        drawn = sample_depths_distributed(cfg, count=6, generator=gen, device="cpu")
+        out_list.append((rank, drawn))
+        dist.barrier()
+    finally:
+        import gc
+        gc.collect()
+        dist.destroy_process_group()
+        gc.collect()
+
+
+def test_sample_depths_distributed_2rank_gloo_parity() -> None:
+    import socket
+    import torch.multiprocessing as mp
+    from looped_tf.sampling import sample_depth_distributed
+
+    cfg = LoopedTransformerConfig(
+        vocab_size=128,
+        d_model=32,
+        n_heads=2,
+        n_kv_heads=1,
+        mlp_hidden_dim=64,
+        prelude_layers=1,
+        core_layers=1,
+        coda_layers=1,
+        max_seq_len=16,
+        r_min=2,
+        r_max=8,
+        r_mean=4.0,
+        k_bptt=3,
+        aux_depth_loss_weight=0.1,
+    )
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    ctx = mp.get_context("spawn")
+    mgr = ctx.Manager()
+    results = mgr.list()
+    mp.spawn(_sample_depths_2rank_worker, args=(2, port, cfg, results), nprocs=2, join=True)
+
+    by_rank = dict(results)
+    assert len(by_rank) == 2
+    assert len(by_rank[0]) == 6
+    assert by_rank[0] == by_rank[1], f"2-rank depth mismatch: {by_rank[0]} != {by_rank[1]}"
+
+    ref_gen = torch.Generator().manual_seed(123)
+    expected = [sample_depth_distributed(cfg, generator=ref_gen) for _ in range(6)]
+    assert by_rank[0] == expected

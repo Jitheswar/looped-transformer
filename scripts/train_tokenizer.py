@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -225,17 +226,30 @@ def train_bpe_tokenizer(
     """Train and save `tokenizer.json` and `tokenizer_meta.json`."""
     if not domains:
         raise ValueError("At least one input file or config domain must be provided")
-    if vocab_size < 256 + len(SPECIAL_TOKENS):
+    for dom in domains:
+        if (
+            isinstance(dom.weight, bool)
+            or not isinstance(dom.weight, (int, float))
+            or not (math.isfinite(dom.weight) and dom.weight > 0.0)
+        ):
+            raise ValueError(
+                f"Domain weight must be finite and > 0 for {dom.name!r}, got {dom.weight!r}"
+            )
+    if isinstance(min_frequency, bool) or not isinstance(min_frequency, int) or min_frequency < 0:
+        raise ValueError(f"min_frequency must be an integer >= 0, got {min_frequency!r}")
+    if isinstance(vocab_size, bool) or not isinstance(vocab_size, int) or vocab_size < 256 + len(SPECIAL_TOKENS):
         raise ValueError(
             f"vocab_size ({vocab_size}) must be >= {256 + len(SPECIAL_TOKENS)} "
             "(256 byte tokens + special tokens)"
         )
-    if max_token_length is not None and max_token_length < 1:
-        raise ValueError(f"max_token_length must be >= 1, got {max_token_length}")
-    if max_bytes < 1:
-        raise ValueError(f"max_bytes must be >= 1, got {max_bytes}")
-    if batch_size < 1:
-        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+    if max_token_length is not None and (
+        isinstance(max_token_length, bool) or not isinstance(max_token_length, int) or max_token_length < 1
+    ):
+        raise ValueError(f"max_token_length must be >= 1, got {max_token_length!r}")
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1:
+        raise ValueError(f"max_bytes must be >= 1, got {max_bytes!r}")
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size!r}")
 
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)

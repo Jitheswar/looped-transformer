@@ -34,11 +34,14 @@ class RotaryEmbedding(nn.Module):
         self._build_cache(max_seq_len, device=inv_freq.device)
 
     def _apply(self, fn, recurse: bool = True):
+        was_meta = self.inv_freq.device.type == "meta"
         super()._apply(fn, recurse=recurse)
-        # Keep RoPE buffers in float32 even if a parent model is cast with `.to(dtype=bf16/fp16)`.
+        # Keep RoPE buffers in float32 even if a parent model is cast with `.to(dtype=bf16/fp16)`,
+        # and rebuild when materializing off the `meta` device (e.g. `to_empty()`).
         # Recompute `inv_freq` from `theta` so lower-precision casts cannot introduce phase drift.
         if self.inv_freq.device.type != "meta" and (
-            self.inv_freq.dtype != torch.float32
+            was_meta
+            or self.inv_freq.dtype != torch.float32
             or self.cos_cached.dtype != torch.float32
             or self.sin_cached.dtype != torch.float32
         ):
@@ -70,7 +73,9 @@ class RotaryEmbedding(nn.Module):
         position_ids: Tensor | None = None,
     ) -> None:
         """Grow or move the RoPE cache outside compiled regions (avoids graph breaks)."""
-        if position_ids is not None and position_ids.numel() > 0:
+        if position_ids is not None and position_ids.numel() > 0 and not torch.compiler.is_compiling():
+            if bool((position_ids < 0).any().item()):
+                raise ValueError("position_ids must be non-negative")
             max_pos = int(position_ids.max().item()) + 1
             needed = max(seq_len, max_pos)
         else:
@@ -92,10 +97,28 @@ class RotaryEmbedding(nn.Module):
         - If `position_ids` has shape `[T]`: returns `[1, 1, T, head_dim]`.
         - If `position_ids` has shape `[B, T]`: returns `[B, 1, T, head_dim]`.
         """
+        if position_ids is not None and torch.compiler.is_compiling():
+            pos = position_ids.to(device=device, dtype=torch.long).float()
+            if pos.ndim not in (1, 2):
+                raise ValueError(f"position_ids must be 1D or 2D, got shape {tuple(pos.shape)}")
+            inv_freq = self.inv_freq.to(device=device, dtype=torch.float32)
+            freqs = pos.unsqueeze(-1) * inv_freq
+            emb = torch.cat([freqs, freqs], dim=-1)
+            cos = emb.cos()
+            sin = emb.sin()
+            if pos.ndim == 1:
+                return cos.unsqueeze(0).unsqueeze(0), sin.unsqueeze(0).unsqueeze(0)
+            return cos.unsqueeze(1), sin.unsqueeze(1)
+
         # Avoid Dynamo graph break (gb0124) from `Tensor.item()` inside compiled regions;
-        # callers pre-size via `ensure_capacity()` before invoking compiled blocks.
+        # validate non-negative position_ids and pre-size cache in eager mode.
         if position_ids is not None and not torch.compiler.is_compiling():
-            max_pos = int(position_ids.max().item()) + 1 if position_ids.numel() > 0 else 1
+            if position_ids.numel() > 0:
+                if bool((position_ids < 0).any().item()):
+                    raise ValueError("position_ids must be non-negative")
+                max_pos = int(position_ids.max().item()) + 1
+            else:
+                max_pos = 1
             needed = max(seq_len, max_pos)
         else:
             needed = seq_len
@@ -154,18 +177,20 @@ def _merge_attn_masks(
     dtype: torch.dtype,
 ) -> Tensor | None:
     if attn_mask is None:
-        return cache_mask
+        if cache_mask is None or cache_mask.dtype == torch.bool:
+            return cache_mask
+        return cache_mask.to(dtype=dtype)
     if cache_mask is None:
-        return attn_mask
+        if attn_mask.dtype == torch.bool:
+            return attn_mask
+        return attn_mask.to(dtype=dtype)
     if attn_mask.dtype == torch.bool and cache_mask.dtype == torch.bool:
         return attn_mask & cache_mask
-    a = attn_mask if attn_mask.dtype != torch.bool else torch.zeros_like(
-        attn_mask, dtype=dtype
-    ).masked_fill(~attn_mask, torch.finfo(dtype).min)
-    b = cache_mask if cache_mask.dtype != torch.bool else torch.zeros_like(
-        cache_mask, dtype=dtype
-    ).masked_fill(~cache_mask, torch.finfo(dtype).min)
-    return a + b
+    if attn_mask.dtype == torch.bool:
+        return cache_mask.to(dtype=dtype).masked_fill(~attn_mask, torch.finfo(dtype).min)
+    if cache_mask.dtype == torch.bool:
+        return attn_mask.to(dtype=dtype).masked_fill(~cache_mask, torch.finfo(dtype).min)
+    return attn_mask.to(dtype=dtype) + cache_mask.to(dtype=dtype)
 
 
 class GQAAttention(nn.Module):
@@ -205,7 +230,7 @@ class GQAAttention(nn.Module):
         attn_mask: Tensor | None = None,
         kv_cache: BaseLoopedKVCache | None = None,
         layer_idx: int = 0,
-        step_idx: int = 0,
+        step_idx: int | Tensor = 0,
         is_core: bool = False,
         cache_slot_indices: Tensor | None = None,
     ) -> Tensor:
@@ -221,9 +246,18 @@ class GQAAttention(nn.Module):
 
         cos, sin = rope.get_cos_sin(seq_len=q_len, device=x.device, position_ids=position_ids)
         q, k = apply_rotary_emb(q, k, cos, sin)
+        if q.dtype != v.dtype:
+            q = q.to(v.dtype)
+            k = k.to(v.dtype)
 
         cache_attn_mask: Tensor | None = None
+        out_dtype = q.dtype
         if kv_cache is not None:
+            cache_dtype = getattr(kv_cache, "dtype", k.dtype)
+            if k.dtype != cache_dtype:
+                k = k.to(cache_dtype)
+            if v.dtype != cache_dtype:
+                v = v.to(cache_dtype)
             k, v, cache_attn_mask = kv_cache.update(
                 layer_idx=layer_idx,
                 k=k,
@@ -233,6 +267,8 @@ class GQAAttention(nn.Module):
                 is_core=is_core,
                 slot_indices=cache_slot_indices,
             )
+            if q.dtype != k.dtype:
+                q = q.to(k.dtype)
 
         eff_mask = _merge_attn_masks(attn_mask, cache_attn_mask, dtype=q.dtype)
         # Enforce causal masking identically on every iteration.
@@ -249,6 +285,8 @@ class GQAAttention(nn.Module):
             is_causal=use_is_causal,
             enable_gqa=(self.n_rep > 1),
         )
+        if out.dtype != out_dtype:
+            out = out.to(out_dtype)
         if self.attn_gate is not None:
             gate = torch.sigmoid(self.attn_gate(x)).transpose(1, 2).unsqueeze(-1)
             out = out * gate

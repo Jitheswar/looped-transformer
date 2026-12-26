@@ -180,7 +180,7 @@ Streaming HuggingFace datasets via `hf:...` specs (`scripts/prepare_data.py`, `s
 
 ### Run the Test Suite
 
-There are 128 tests across 24 files in `tests/`. CUDA-only tests skip automatically when no GPU is visible.
+There are 171 core tests across 24 files in `tests/` (plus 78 Pass 1 audit regression tests in `tests/test_audit_p1_*.py` = 249 pre-Pass-2 baseline, plus Pass 2 audit suites in `tests/test_audit_p2_*.py`). CUDA-only and optional `lm-eval` tests skip automatically when unavailable.
 
 ```bash
 # Full suite (runs CUDA/FSDP/compile tests on GPU when available)
@@ -284,8 +284,8 @@ Modeled for 3x NVIDIA A100-80GB under FSDP1 `FULL_SHARD`, `bfloat16`, Core activ
 
 | Config | Unique Params | `mb` / `ga` / `seq` | Global Batch (tok/step) | Total Steps | Est. Peak VRAM / GPU | Free Headroom | Next `2x mb` VRAM | Est. Wall Time (35% MFU) |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `configs/pilot_150m.yaml` | 161.9M | `32` / `3` / `2048` | 589,824 | 5,053 | **48.69 GB** | 31.31 GB | 93.03 GB (OOM) | 13.9 h |
-| `configs/prod_1b.yaml` | 1,103.1M | `4` / `24` / `4096` | 1,179,648 | 2,527 | **60.55 GB** | 19.45 GB | 109.07 GB (OOM) | 141.4 h |
+| `configs/pilot_150m.yaml` | 161.9M | `32` / `3` / `2048` | 589,824 | 5,053 | **48.69 GB** | 31.31 GB | 93.03 GB (OOM) | 13.4 h |
+| `configs/prod_1b.yaml` | 1,103.1M | `4` / `24` / `4096` | 1,179,648 | 2,527 | **60.55 GB** | 19.45 GB | 109.07 GB (OOM) | 132.9 h |
 
 ### Launch & Verification Commands
 
@@ -320,7 +320,7 @@ python scripts/calc_hpc_batch.py --world-size 3 --gpu-vram-gb 80
 ├── docs/                    # Architecture dossier, ablations, optimization, tokenizer & HPC logs
 ├── scripts/                 # Training, SFT, data prep, tokenizer, eval, serving & HPC launchers
 ├── src/looped_tf/           # Core Python package (model, halting, kv_cache, optim, checkpoint, data, eval)
-├── tests/                   # 128 pytest unit, parity, compile, FSDP, preemption, SFT & serving tests
+├── tests/                   # 171 core + 78 Pass-1 audit (249 pre-Pass-2) + Pass-2 audit pytest tests
 ├── tokenizers/looped_50k/   # Committed 50,304-vocab ByteLevel BPE tokenizer + metadata
 ├── ablation_runs/           # Recorded JSON/Markdown outputs from controlled local ablations
 ├── AGENTS.md                # Detailed engineering manual, invariants, commands, and footguns

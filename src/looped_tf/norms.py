@@ -19,11 +19,10 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: Tensor) -> Tensor:
-        input_dtype = x.dtype
+        out_dtype = torch.promote_types(x.dtype, self.weight.dtype)
         x_fp32 = x.float()
         rms_inv = torch.rsqrt(x_fp32.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        normed = (x_fp32 * rms_inv).to(input_dtype)
-        return normed * self.weight
+        return (x_fp32 * rms_inv * self.weight.float()).to(out_dtype)
 
 
 class SandwichNorm(nn.Module):

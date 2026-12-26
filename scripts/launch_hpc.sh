@@ -86,6 +86,7 @@ esac
 
 DRY_RUN=0
 NO_RESUME=0
+HAS_CONFIG=0
 HAS_OUTPUT_DIR=0
 HAS_RESUME=0
 OUTPUT_DIR="${DEFAULT_OUT_DIR}"
@@ -100,6 +101,22 @@ while [[ $# -gt 0 ]]; do
             ;;
         --no-resume)
             NO_RESUME=1
+            shift
+            ;;
+        --config)
+            if [[ $# -lt 2 ]]; then
+                echo "[launch_hpc] ERROR: --config requires a value." >&2
+                exit 2
+            fi
+            CONFIG_PATH="$2"
+            HAS_CONFIG=1
+            FORWARD_ARGS+=("$1" "$2")
+            shift 2
+            ;;
+        --config=*)
+            CONFIG_PATH="${1#*=}"
+            HAS_CONFIG=1
+            FORWARD_ARGS+=("$1")
             shift
             ;;
         --output-dir)
@@ -174,7 +191,10 @@ if [[ "${MODE}" == "sft" && ! -e "${INIT_FROM}" ]]; then
     exit 1
 fi
 
-FINAL_ARGS=("--config" "${CONFIG_PATH}")
+FINAL_ARGS=()
+if [[ "${HAS_CONFIG}" -eq 0 ]]; then
+    FINAL_ARGS+=("--config" "${CONFIG_PATH}")
+fi
 if [[ "${MODE}" == "sft" ]]; then
     FINAL_ARGS+=("--init-from" "${INIT_FROM}")
 fi
@@ -264,7 +284,9 @@ trap 'handle_preempt USR1' USR1
 trap 'handle_int' INT
 
 echo "[launch_hpc] Launching (${MODE}): ${LAUNCH_CMD[*]}"
-"${LAUNCH_CMD[@]}" &
+# Ignore USR1 across torchrun and worker exec so early USR1 cannot kill workers before
+# Python installs PreemptionSignalHandler (workers still detect LOOPED_TF_PREEMPT_FILE).
+( trap '' USR1; exec "${LAUNCH_CMD[@]}" ) &
 CHILD_PID=$!
 set +e
 wait "${CHILD_PID}"

@@ -185,13 +185,11 @@ def test_stage1_train_custom_bpe_tokenizer(tmp_path: Path) -> None:
 def test_stage2_looped_tokenizer_backends_and_end_to_end_pipeline(tmp_path: Path) -> None:
     import math
 
+    import pytest
     import torch
-    from lm_eval.api.instance import Instance
-    from lm_eval.api.registry import get_model
 
     from looped_tf.config import LoopedTransformerConfig
     from looped_tf.data import MemmapShardDataset, load_data_meta
-    from looped_tf.eval_adapter import LoopedTFHarnessLM
     from looped_tf.model import PreludeCoreCodaLM
     from looped_tf.tokenizer import LoopedTokenizer
 
@@ -277,6 +275,12 @@ def test_stage2_looped_tokenizer_backends_and_end_to_end_pipeline(tmp_path: Path
     assert int(x.min().item()) >= 0 and int(x.max().item()) < 2048
 
     # 3. LoopedTFHarnessLM with custom tokenizer (both direct and registry string).
+    pytest.importorskip("lm_eval")
+    from lm_eval.api.instance import Instance
+    from lm_eval.api.registry import get_model
+
+    from looped_tf.eval_adapter import LoopedTFHarnessLM
+
     ckpt_dir = tmp_path / "ckpt_2048"
     cfg = LoopedTransformerConfig(
         vocab_size=2048,

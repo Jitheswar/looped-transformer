@@ -45,7 +45,15 @@ def evaluate_scaling(
     device: torch.device,
 ) -> list[dict[str, float | int]]:
     model.eval()
-    sorted_depths = sorted(set(depths))
+    if not depths or any(isinstance(d, bool) or not isinstance(d, int) or d < 1 for d in depths):
+        raise ValueError(f"depths must be a non-empty sequence of integers >= 1, got {depths!r}")
+    if isinstance(num_batches, bool) or not isinstance(num_batches, int) or num_batches < 1:
+        raise ValueError(f"num_batches must be an integer >= 1, got {num_batches!r}")
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError(f"batch_size must be an integer >= 1, got {batch_size!r}")
+    if isinstance(seq_len, bool) or not isinstance(seq_len, int) or seq_len < 1:
+        raise ValueError(f"seq_len must be an integer >= 1, got {seq_len!r}")
+    sorted_depths = sorted(set(int(d) for d in depths))
     max_r = sorted_depths[-1]
     depth_set = set(sorted_depths)
     vocab_size = model.config.vocab_size
@@ -67,12 +75,15 @@ def evaluate_scaling(
         )
         e = model.run_prelude(input_ids)
         s = model.init_recurrent_state(e, generator=state_gen)
+        loop_state = model.init_loop_state(e)
         prev_logits: torch.Tensor | None = model.run_coda(s) if 1 in depth_set else None
 
         for step_idx in range(max_r):
             r = step_idx + 1
             s_prev = s
-            s = model.core_step(s, e, step_idx=step_idx)
+            s, loop_state = model.core_step_stateful(
+                s, e, loop_state=loop_state, step_idx=step_idx
+            )
 
             need_prev_logits = (r + 1) in depth_set
             need_eval = r in depth_set

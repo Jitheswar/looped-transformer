@@ -130,6 +130,38 @@ def _assert_kv_parity_fp32(cfg: LoopedTransformerConfig, mode: str = "recycled",
     assert max_diff <= 1.0e-4, f"KV parity failed ({mode}, r={r}): max_diff={max_diff:.6e}"
 
 
+def _assert_recycled_vs_copy_on_exit_parity(cfg: LoopedTransformerConfig, r: int = 4) -> None:
+    """Verify RecycledFinalStateCache and CopyOnExitCache match at r > 1 (Core K/V overwrite)."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.manual_seed(42)
+    model = PreludeCoreCodaLM(cfg).to(device=device, dtype=torch.float32).eval()
+    input_ids = torch.randint(0, cfg.vocab_size, (2, 16), device=device)
+    with torch.no_grad():
+        e = model.run_prelude(input_ids)
+        s0 = model.init_recurrent_state(e, generator=torch.Generator(device=device).manual_seed(99))
+
+    outs = {}
+    for mode in ("recycled", "copy_on_exit"):
+        cache = create_kv_cache(cfg, batch_size=2, max_seq_len=64, device=device, dtype=torch.float32, num_steps=r, mode=mode)
+        chunks = []
+        with torch.no_grad():
+            for t in range(input_ids.shape[1]):
+                pos = torch.tensor([t], device=device, dtype=torch.long)
+                out = model(
+                    input_ids[:, t : t + 1],
+                    num_steps=r,
+                    position_ids=pos,
+                    kv_cache=cache,
+                    init_state=s0[:, t : t + 1, :],
+                )
+                cache.commit_exit(position_ids=pos)
+                chunks.append(out.logits)
+        outs[mode] = torch.cat(chunks, dim=1)
+
+    max_diff = float((outs["recycled"] - outs["copy_on_exit"]).abs().max().item())
+    assert max_diff <= 1.0e-4, f"recycled vs copy_on_exit mismatch at r={r}: max_diff={max_diff:.6e}"
+
+
 def _assert_flat_tbptt_vram(cfg: LoopedTransformerConfig) -> None:
     if not torch.cuda.is_available():
         pytest.skip("CUDA required for flat VRAM test")
@@ -159,13 +191,10 @@ def _assert_flat_tbptt_vram(cfg: LoopedTransformerConfig) -> None:
     assert spread <= 0.05, f"Peak VRAM spread exceeded 5%: {peaks} (spread={spread:.4f})"
 
 
-def _assert_fsdp_step(cfg: LoopedTransformerConfig) -> None:
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA required for FSDP test")
-    port = _find_free_port()
+def _fsdp_step_worker(rank: int, world_size: int, port: int, cfg: LoopedTransformerConfig) -> None:
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(backend="gloo", rank=0, world_size=1)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
     try:
         device = torch.device("cuda", 0)
         torch.cuda.set_device(device)
@@ -175,7 +204,7 @@ def _assert_fsdp_step(cfg: LoopedTransformerConfig) -> None:
             base,
             auto_wrap_policy=ModuleWrapPolicy({TransformerBlock}),
             mixed_precision=MixedPrecision(
-                param_dtype=torch.bfloat16, reduce_dtype=torch.bfloat16, buffer_dtype=torch.bfloat16
+                param_dtype=torch.bfloat16, reduce_dtype=torch.bfloat16, buffer_dtype=torch.float32
             ),
             device_id=device,
             use_orig_params=True,
@@ -183,7 +212,13 @@ def _assert_fsdp_step(cfg: LoopedTransformerConfig) -> None:
         opt = torch.optim.AdamW(fsdp.parameters(), lr=1e-3)
         x = torch.randint(0, cfg.vocab_size, (2, 16), device=device)
         y = torch.randint(0, cfg.vocab_size, (2, 16), device=device)
-        for r in (4, 8):
+
+        torch._dynamo.reset()
+        torch._dynamo.utils.counters.clear()
+
+        for i, r in enumerate((4, 8, 6)):
+            if i == 1:
+                torch._dynamo.utils.counters.clear()
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 out = tbptt_forward_and_loss(fsdp, x, y, cfg, num_steps=r, aux_step_idx=r - 1, k_bptt=2)  # type: ignore[arg-type]
@@ -191,8 +226,24 @@ def _assert_fsdp_step(cfg: LoopedTransformerConfig) -> None:
             out.loss.backward()
             assert torch.isfinite(fsdp.clip_grad_norm_(1.0))
             opt.step()
+
+        recompiles = sum(torch._dynamo.utils.counters["recompiles"].values())
+        assert recompiles == 0, (
+            f"Unexpected FSDP+compile recompiles on rank {rank}: "
+            f"{dict(torch._dynamo.utils.counters['recompiles'])}"
+        )
+        dist.barrier()
     finally:
+        gc.collect()
         dist.destroy_process_group()
+        gc.collect()
+
+
+def _assert_fsdp_step(cfg: LoopedTransformerConfig) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for FSDP test")
+    port = _find_free_port()
+    mp.spawn(_fsdp_step_worker, args=(2, port, cfg), nprocs=2, join=True)
 
 
 def _assert_safetensors_roundtrip(cfg: LoopedTransformerConfig, tmp_path: Path) -> None:
@@ -220,10 +271,11 @@ def test_qk_norm_compile_kv_fsdp_roundtrip(tmp_path: Path) -> None:
     _assert_zero_recompiles(cfg)
     _assert_kv_parity_fp32(cfg, mode="recycled", r=1)
     _assert_kv_parity_fp32(cfg, mode="copy_on_exit", r=1)
+    _assert_recycled_vs_copy_on_exit_parity(cfg, r=4)
     _assert_kv_parity_fp32(cfg, mode="exact_depth", r=4)
+    _assert_safetensors_roundtrip(cfg, tmp_path)
     _assert_flat_tbptt_vram(_base_cfg(use_qk_norm=True, r_max=64, k_bptt=4))
     _assert_fsdp_step(cfg)
-    _assert_safetensors_roundtrip(cfg, tmp_path)
 
 
 # ---- Upgrade 2: Qwen Headwise Post-SDPA Gated Attention ----
@@ -240,10 +292,11 @@ def test_gated_attn_compile_kv_fsdp_roundtrip(tmp_path: Path) -> None:
     _assert_zero_recompiles(cfg)
     _assert_kv_parity_fp32(cfg, mode="recycled", r=1)
     _assert_kv_parity_fp32(cfg, mode="copy_on_exit", r=1)
+    _assert_recycled_vs_copy_on_exit_parity(cfg, r=4)
     _assert_kv_parity_fp32(cfg, mode="exact_depth", r=4)
+    _assert_safetensors_roundtrip(cfg, tmp_path)
     _assert_flat_tbptt_vram(_base_cfg(use_gated_attn=True, r_max=64, k_bptt=4))
     _assert_fsdp_step(cfg)
-    _assert_safetensors_roundtrip(cfg, tmp_path)
 
 
 # ---- Upgrade 3: StateLoop Selective-SSM Persistent Loop State ----
@@ -273,10 +326,11 @@ def test_stateloop_compile_kv_cdb_fsdp_roundtrip(tmp_path: Path) -> None:
     _assert_zero_recompiles(cfg)
     _assert_kv_parity_fp32(cfg, mode="recycled", r=1)
     _assert_kv_parity_fp32(cfg, mode="copy_on_exit", r=1)
+    _assert_recycled_vs_copy_on_exit_parity(cfg, r=4)
     _assert_kv_parity_fp32(cfg, mode="exact_depth", r=4)
+    _assert_safetensors_roundtrip(cfg, tmp_path)
     _assert_flat_tbptt_vram(_base_cfg(use_stateloop=True, r_max=64, k_bptt=4))
     _assert_fsdp_step(cfg)
-    _assert_safetensors_roundtrip(cfg, tmp_path)
 
 
 # ---- Upgrade 4: DeepSeek-V3 Shared-Head Multi-Token Prediction ----
@@ -302,10 +356,11 @@ def test_mtp_compile_kv_fsdp_roundtrip(tmp_path: Path) -> None:
     _assert_zero_recompiles(cfg)
     _assert_kv_parity_fp32(cfg, mode="recycled", r=1)
     _assert_kv_parity_fp32(cfg, mode="copy_on_exit", r=1)
+    _assert_recycled_vs_copy_on_exit_parity(cfg, r=4)
     _assert_kv_parity_fp32(cfg, mode="exact_depth", r=4)
+    _assert_safetensors_roundtrip(cfg, tmp_path)
     _assert_flat_tbptt_vram(_base_cfg(use_mtp=True, r_max=64, k_bptt=4))
     _assert_fsdp_step(cfg)
-    _assert_safetensors_roundtrip(cfg, tmp_path)
 
 
 # ---- Upgrade 5: Hybrid Muon + AdamW Optimizer ----
@@ -392,8 +447,10 @@ def _muon_fsdp_worker(
 
 
 def test_muon_fsdp_2rank_vs_single_rank_parity(tmp_path: Path) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for FSDP")
     torch.manual_seed(17)
-    device = torch.device("cuda", 0) if torch.cuda.is_available() else torch.device("cpu")
+    device = torch.device("cuda", 0)
     cfg = _base_cfg(use_gated_attn=True, use_mtp=True, aux_depth_loss_weight=0.0)
     ref = PreludeCoreCodaLM(cfg).float().train().to(device=device)
     init_sd = {k: v.detach().cpu().clone() for k, v in ref.state_dict().items()}
@@ -442,66 +499,105 @@ def test_muon_fsdp_2rank_vs_single_rank_parity(tmp_path: Path) -> None:
         assert abs(lr_ - lf_) <= 1.0e-4, f"Step {i} mismatch: single={lr_:.6f}, fsdp={lf_:.6f}"
 
 
-def test_muon_fsdp_dcp_checkpoint_resume(tmp_path: Path) -> None:
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA required for FSDP DCP Muon test")
-
-    port = _find_free_port()
+def _muon_fsdp_dcp_worker(
+    rank: int,
+    world_size: int,
+    port: int,
+    ckpt_root_str: str,
+    out_file: str,
+) -> None:
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(backend="gloo", rank=0, world_size=1)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
     try:
         device = torch.device("cuda", 0)
         torch.cuda.set_device(device)
         cfg = _base_cfg(use_gated_attn=True, use_mtp=True)
         train_cfg = TrainConfig(optimizer="muon", lr=1.0e-3, weight_decay=0.1)
-        x = torch.randint(0, cfg.vocab_size, (2, 16), device=device)
-        y = torch.randint(0, cfg.vocab_size, (2, 16), device=device)
+        global_bsz = 4
+        local_bsz = global_bsz // world_size
+        sl = slice(rank * local_bsz, (rank + 1) * local_bsz)
+
+        def _batch(step: int):
+            g = torch.Generator().manual_seed(300 + step)
+            x = torch.randint(0, cfg.vocab_size, (global_bsz, 16), generator=g)
+            y = torch.randint(0, cfg.vocab_size, (global_bsz, 16), generator=g)
+            s0 = torch.randn(global_bsz, 16, cfg.d_model, generator=g)
+            return x[sl].to(device), y[sl].to(device), s0[sl].to(device)
 
         def _build(seed: int):
             torch.manual_seed(seed)
             torch.cuda.manual_seed_all(seed)
             base = PreludeCoreCodaLM(cfg).to(device=device).float().train()
             orig_shapes = {n: tuple(p.shape) for n, p in base.named_parameters()}
-            fsdp = FSDP(base, auto_wrap_policy=ModuleWrapPolicy({TransformerBlock}), device_id=device, use_orig_params=True)
+            fsdp = FSDP(
+                base,
+                auto_wrap_policy=ModuleWrapPolicy({TransformerBlock}),
+                device_id=device,
+                use_orig_params=True,
+            )
             opt = build_optimizer(fsdp, train_cfg, orig_shapes=orig_shapes)
             return fsdp, opt
 
+        def _run_steps(m, o, steps: range) -> list[float]:
+            losses: list[float] = []
+            for s in steps:
+                x_l, y_l, s0_l = _batch(s)
+                o.zero_grad(set_to_none=True)
+                out = tbptt_forward_and_loss(m, x_l, y_l, cfg, num_steps=4, k_bptt=4, init_state=s0_l)
+                out.loss.backward()
+                o.step()
+                l_mean = out.loss.detach().float().cpu().clone()
+                dist.all_reduce(l_mean, op=dist.ReduceOp.SUM)
+                l_mean.div_(world_size)
+                losses.append(float(l_mean.item()))
+            return losses
+
         m_ref, o_ref = _build(21)
-        ref_losses = []
-        for s in range(4):
-            o_ref.zero_grad(set_to_none=True)
-            out = tbptt_forward_and_loss(m_ref, x, y, cfg, num_steps=4, k_bptt=4, generator=torch.Generator(device=device).manual_seed(100 + s))
-            out.loss.backward()
-            o_ref.step()
-            ref_losses.append(float(out.loss.item()))
+        ref_losses = _run_steps(m_ref, o_ref, range(4))
+        del m_ref, o_ref
 
         m_run, o_run = _build(21)
-        for s in range(2):
-            o_run.zero_grad(set_to_none=True)
-            out = tbptt_forward_and_loss(m_run, x, y, cfg, num_steps=4, k_bptt=4, generator=torch.Generator(device=device).manual_seed(100 + s))
-            out.loss.backward()
-            o_run.step()
-
-        ckpt_root = tmp_path / "muon_dcp"
+        _run_steps(m_run, o_run, range(2))
+        ckpt_root = Path(ckpt_root_str)
         save_training_checkpoint(ckpt_root, step=2, model=m_run, optimizer=o_run, keep_last_n=2)
         del m_run, o_run
 
         m_res, o_res = _build(999)
-        assert load_training_checkpoint(ckpt_root, model=m_res, optimizer=o_res) == 2
-        res_losses = []
-        for s in range(2, 4):
-            o_res.zero_grad(set_to_none=True)
-            out = tbptt_forward_and_loss(m_res, x, y, cfg, num_steps=4, k_bptt=4, generator=torch.Generator(device=device).manual_seed(100 + s))
-            out.loss.backward()
-            o_res.step()
-            res_losses.append(float(out.loss.item()))
+        loaded_step = load_training_checkpoint(ckpt_root, model=m_res, optimizer=o_res)
+        res_losses = _run_steps(m_res, o_res, range(2, 4))
+        del m_res, o_res
 
-        assert abs(res_losses[-1] - ref_losses[-1]) <= 1.0e-4, (
-            f"Muon DCP resume mismatch: ref={ref_losses[-1]:.6f}, res={res_losses[-1]:.6f}"
-        )
+        if rank == 0:
+            torch.save({"loaded_step": loaded_step, "ref_losses": ref_losses, "res_losses": res_losses}, out_file)
+        dist.barrier()
     finally:
+        gc.collect()
         dist.destroy_process_group()
+        gc.collect()
+
+
+def test_muon_fsdp_dcp_checkpoint_resume(tmp_path: Path) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for FSDP")
+
+    port = _find_free_port()
+    ckpt_root = tmp_path / "muon_dcp"
+    out_file = tmp_path / "muon_dcp_res.pt"
+    mp.spawn(
+        _muon_fsdp_dcp_worker,
+        args=(2, port, str(ckpt_root), str(out_file)),
+        nprocs=2,
+        join=True,
+    )
+    res = torch.load(out_file, map_location="cpu", weights_only=True)
+    assert res["loaded_step"] == 2
+    assert (ckpt_root / "step_00000002" / "dcp" / ".metadata").is_file()
+    ref_losses = res["ref_losses"]
+    res_losses = res["res_losses"]
+    assert abs(res_losses[-1] - ref_losses[-1]) <= 1.0e-4, (
+        f"Muon 2-rank FSDP DCP resume mismatch: ref={ref_losses[-1]:.6f}, res={res_losses[-1]:.6f}"
+    )
 
 
 # ---- Combined Winning Stack Smoke Test ----
@@ -511,8 +607,8 @@ def test_combined_promoted_stack_compile_kv_fsdp_roundtrip(tmp_path: Path) -> No
     _assert_zero_recompiles(cfg)
     _assert_kv_parity_fp32(cfg, mode="recycled", r=1)
     _assert_kv_parity_fp32(cfg, mode="copy_on_exit", r=1)
+    _assert_recycled_vs_copy_on_exit_parity(cfg, r=4)
     _assert_kv_parity_fp32(cfg, mode="exact_depth", r=4)
-    _assert_flat_tbptt_vram(_base_cfg(use_qk_norm=True, use_gated_attn=True, use_mtp=True, r_max=64, k_bptt=4))
     _assert_safetensors_roundtrip(cfg, tmp_path)
 
     from looped_tf import load_yaml_config
@@ -523,6 +619,9 @@ def test_combined_promoted_stack_compile_kv_fsdp_roundtrip(tmp_path: Path) -> No
         assert mc.use_mtp is True
         assert mc.use_stateloop is False
         assert tc.optimizer == "muon"
+
+    _assert_flat_tbptt_vram(_base_cfg(use_qk_norm=True, use_gated_attn=True, use_mtp=True, r_max=64, k_bptt=4))
+    _assert_fsdp_step(cfg)
 
 
 @pytest.mark.parametrize("tie_word_embeddings", [True, False])

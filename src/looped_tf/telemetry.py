@@ -324,6 +324,7 @@ def _unwrap_model(model: nn.Module) -> PreludeCoreCodaLM:
     return model
 
 
+@torch.compiler.disable
 @torch.no_grad()
 def evaluate_contraction_and_depths(
     model: nn.Module,
@@ -336,10 +337,12 @@ def evaluate_contraction_and_depths(
     world_size: int = 1,
     max_diag_steps: int = 32,
     collapse_threshold: float = 1.0e-4,
+    eval_chunk_size: int = 512,
 ) -> dict[str, Any]:
     """Run lightweight multi-depth validation and contraction diagnostics across steps `1..max_r`.
 
-    Safe for single-GPU/CPU, DDP, and FSDP-wrapped models.
+    Safe for single-GPU/CPU, DDP, and FSDP-wrapped models (including compiled FSDP + bf16).
+    Uses chunked `lm_head` projection so full `[B, T, V]` float32 logits are never materialized.
     """
     if not val_batches:
         raise ValueError("val_batches must be non-empty")
@@ -349,7 +352,7 @@ def evaluate_contraction_and_depths(
     sorted_depths = sorted(set(int(d) for d in depths))
     max_r = max(max(sorted_depths), int(max_diag_steps))
     depth_set = set(sorted_depths)
-    vocab_size = base_model.config.vocab_size
+    chunk_size = max(1, int(eval_chunk_size))
 
     was_training = model.training
     model.eval()
@@ -363,6 +366,8 @@ def evaluate_contraction_and_depths(
 
     try:
         with contextlib.ExitStack() as stack:
+            if hasattr(torch, "compiler") and hasattr(torch.compiler, "set_stance"):
+                stack.enter_context(torch.compiler.set_stance("force_eager"))
             if isinstance(model, FSDP):
                 # Unshard root-level params (tok_emb, adapter, final_norm, lm_head) only;
                 # TransformerBlock child FSDP units execute their own sharded forwards.
@@ -371,12 +376,14 @@ def evaluate_contraction_and_depths(
             for input_ids, labels in val_batches:
                 x = input_ids.to(device=dev, dtype=torch.long, non_blocking=(dev.type == "cuda"))
                 y = labels.to(device=dev, dtype=torch.long, non_blocking=(dev.type == "cuda"))
+                y_1d = y.reshape(-1)
+                valid_tokens = int((y_1d != -100).sum().item())
 
                 with torch.amp.autocast(dev.type, dtype=amp_dtype, enabled=use_amp):
                     e = base_model.run_prelude(x)
                     s_prev = base_model.init_recurrent_state(e, generator=state_gen)
                     loop_state = base_model.init_loop_state(e)
-                    prev_logits = base_model.run_coda(s_prev)
+                    h_prev = base_model.final_norm(base_model.run_coda_hidden(s_prev))
 
                     for step_idx in range(max_r):
                         r = step_idx + 1
@@ -386,22 +393,42 @@ def evaluate_contraction_and_depths(
                         delta = float((s_curr.float() - s_prev.float()).norm(dim=-1).mean().item())
                         delta_sums[step_idx] += delta
 
-                        logits_curr = base_model.run_coda(s_curr)
-                        kl = float(compute_step_kl(logits_curr, prev_logits).mean().item())
-                        kl_sums[step_idx] += kl
+                        h_curr = base_model.final_norm(base_model.run_coda_hidden(s_curr))
+                        h_curr_2d = h_curr.reshape(-1, h_curr.shape[-1])
+                        h_prev_2d = h_prev.reshape(-1, h_prev.shape[-1])
+                        n_tokens = int(h_curr_2d.shape[0])
 
-                        if r in depth_set:
-                            loss_r = float(
-                                F.cross_entropy(
-                                    logits_curr.float().reshape(-1, vocab_size),
-                                    y.reshape(-1),
+                        need_loss = r in depth_set
+                        kl_sum_t = torch.zeros((), device=dev, dtype=torch.float64)
+                        ce_sum_t = (
+                            torch.zeros((), device=dev, dtype=torch.float64) if need_loss else None
+                        )
+                        for start in range(0, n_tokens, chunk_size):
+                            end = min(start + chunk_size, n_tokens)
+                            logits_c = base_model.lm_head(h_curr_2d[start:end])
+                            logits_p = base_model.lm_head(h_prev_2d[start:end])
+                            kl_sum_t += compute_step_kl(logits_c, logits_p).to(torch.float64).sum()
+                            del logits_p
+                            if need_loss and ce_sum_t is not None:
+                                ce_sum_t += F.cross_entropy(
+                                    logits_c.float(),
+                                    y_1d[start:end],
                                     ignore_index=-100,
-                                ).item()
+                                    reduction="sum",
+                                ).to(torch.float64)
+                            del logits_c
+
+                        kl_sums[step_idx] += float(kl_sum_t.item()) / max(1, n_tokens)
+                        if need_loss and ce_sum_t is not None:
+                            loss_r = (
+                                float(ce_sum_t.item()) / valid_tokens
+                                if valid_tokens > 0
+                                else float("nan")
                             )
                             loss_sums[r] += loss_r
 
                         s_prev = s_curr
-                        prev_logits = logits_curr
+                        h_prev = h_curr
     finally:
         model.train(was_training)
 
@@ -430,7 +457,15 @@ def evaluate_contraction_and_depths(
     metrics: dict[str, Any] = {}
     for r in sorted_depths:
         val_loss = loss_sums[r] / num_batches
-        val_ppl = math.exp(min(20.0, val_loss))
+        val_ppl = (
+            float("nan")
+            if math.isnan(val_loss)
+            else (
+                float("inf")
+                if math.isinf(val_loss) and val_loss > 0
+                else math.exp(min(20.0, val_loss))
+            )
+        )
         metrics[f"val_loss_r{r}"] = val_loss
         metrics[f"val_ppl_r{r}"] = val_ppl
 
@@ -539,15 +574,25 @@ class TelemetryLogger:
         self._emit(record)
         if self.console and self.is_main:
             ppl_parts = [
-                f"r{k[8:]}={v:.2f}"
+                f"r{k.removeprefix('val_ppl_r')}={v:.2f}"
                 for k, v in eval_metrics.items()
                 if k.startswith("val_ppl_r")
             ]
             norms = eval_metrics.get("contraction_norms", [])
             norm_summary = ""
             if norms:
-                mid = min(15, len(norms) - 1)
-                norm_summary = f" | ||ds|| k1={norms[0]:.3e}, k{mid+1}={norms[mid]:.3e}, k{len(norms)}={norms[-1]:.3e}"
+                n_norms = len(norms)
+                if n_norms == 1:
+                    norm_summary = f" | ||ds|| k1={norms[0]:.3e}"
+                else:
+                    mid = min(15, n_norms - 1)
+                    if mid == n_norms - 1:
+                        norm_summary = f" | ||ds|| k1={norms[0]:.3e}, k{n_norms}={norms[-1]:.3e}"
+                    else:
+                        norm_summary = (
+                            f" | ||ds|| k1={norms[0]:.3e}, "
+                            f"k{mid + 1}={norms[mid]:.3e}, k{n_norms}={norms[-1]:.3e}"
+                        )
             print(f"[eval step {step:4d}] ppl: {', '.join(ppl_parts)}{norm_summary}")
             for w in eval_metrics.get("warnings", []):
                 print(f"[WARN step {step:4d}] {w}")

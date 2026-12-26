@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -262,8 +264,17 @@ def test_cdb_mixed_batch_staggered_rmin_and_exact_depth_step_emb() -> None:
     assert all(3 <= d <= 6 for d in res.exit_depths.tolist())
 
 
-def test_incremental_utf8_streaming_and_sample_next_token() -> None:
-    tok = LoopedTokenizer("hf:tokenizers/looped_50k/tokenizer.json")
+def test_incremental_utf8_streaming_and_sample_next_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    import looped_tf.serving as serving_mod
+
+    tok_path = Path(__file__).resolve().parent.parent / "tokenizers" / "looped_50k" / "tokenizer.json"
+    tok = LoopedTokenizer(f"hf:{tok_path}")
+
+    cfg = _make_cfg("recycled", vocab_size=tok.vocab_size, r_max=2)
+    cfg.max_seq_len = 64
+    model = PreludeCoreCodaLM(cfg).eval()
+    engine = CDBStreamingEngine(model=model, tokenizer=tok, r_max=2)
+
     for text in (
         "Hello café naïve 🚀 ∑ 中文日本語!",
         "def f(x):\n    return x * 2\n",
@@ -282,17 +293,21 @@ def test_incremental_utf8_streaming_and_sample_next_token() -> None:
                 ref_parts.append(ft[len(prev) :])
                 prev = ft
 
-        pending: list[int] = []
-        inc_parts: list[str] = []
-        for t in ids:
-            pending.append(t)
-            ct = tok.decode(pending, skip_special_tokens=False)
-            if ct.endswith("\ufffd"):
-                inc_parts.append("")
-            else:
-                inc_parts.append(ct)
-                pending.clear()
-        assert inc_parts == ref_parts
+        stream_seq = iter([*ids, tok.eos_id])
+        monkeypatch.setattr(serving_mod, "sample_next_token", lambda *a, **kw: next(stream_seq))
+
+        chunks = list(
+            engine.stream_token_ids(
+                [tok.eos_id],
+                max_new_tokens=len(ids) + 4,
+                temperature=0.0,
+                tau=0.0,
+                r_max=2,
+            )
+        )
+        assert [c.token_id for c in chunks] == ids
+        assert [c.text for c in chunks] == ref_parts
+        assert "".join(c.text for c in chunks) == text
 
     # Verify sample_next_token greedy & top_p determinism.
     logits = torch.tensor([0.1, 2.5, 0.3, -1.0, 1.2])

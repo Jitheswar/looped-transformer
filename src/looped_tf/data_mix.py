@@ -8,15 +8,149 @@ from __future__ import annotations
 
 import gzip
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
 import yaml
 
+
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """PyYAML SafeLoader subclass that raises ValueError on duplicate mapping keys."""
+
+
+def _construct_unique_mapping(
+    loader: _UniqueKeySafeLoader,
+    node: yaml.MappingNode,
+    deep: bool = False,
+) -> dict[Any, Any]:
+    seen_explicit: set[Any] = set()
+    for key_node, _ in node.value:
+        if key_node.tag == "tag:yaml.org,2002:merge":
+            continue
+        key = loader.construct_object(key_node, deep=deep)
+        if key in seen_explicit:
+            raise ValueError(
+                f"Duplicate YAML key {key!r} at line {key_node.start_mark.line + 1}"
+            )
+        seen_explicit.add(key)
+    loader.flatten_mapping(node)
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_UniqueKeySafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_unique_mapping,
+)
+
+
+def _find_matching_close(content: str, open_idx: int, open_tag: str, close_tag: str) -> int:
+    """Return index of the ``close_tag`` matching ``open_tag`` at ``open_idx`` (depth-aware)."""
+    depth = 1
+    pos = open_idx + len(open_tag)
+    open_len = len(open_tag)
+    close_len = len(close_tag)
+    while depth > 0:
+        next_close = content.find(close_tag, pos)
+        if next_close == -1:
+            return -1
+        next_open = content.find(open_tag, pos, next_close)
+        if next_open != -1:
+            depth += 1
+            pos = next_open + open_len
+        else:
+            depth -= 1
+            if depth == 0:
+                return next_close
+            pos = next_close + close_len
+    return -1
+
+
+def split_inline_think(
+    content: str,
+    *,
+    drop_stray_close_prefix: bool = False,
+) -> tuple[str | None, str]:
+    """Extract optional ``<think>...</think>`` or ``<|think|>...<|/think|>`` block.
+
+    Returns ``(thinking, answer)`` where ``thinking`` is ``None`` when no think
+    wrapper is present, ``""`` when a matched wrapper is empty, or the stripped
+    reasoning trace otherwise. Always locates the earliest opening tag across
+    both styles and matches its closing tag with depth counting so nested
+    same-style tags stay intact and an unclosed outer tag (with or without
+    leading prefix text) never extracts an inner nested tag of the other style.
+    """
+    earliest: tuple[int, str, str] | None = None
+    for open_tag, close_tag in (("<|think|>", "<|/think|>"), ("<think>", "</think>")):
+        idx = content.find(open_tag)
+        if idx != -1 and (earliest is None or idx < earliest[0]):
+            earliest = (idx, open_tag, close_tag)
+
+    if earliest is None:
+        return None, content
+
+    open_idx, open_tag, close_tag = earliest
+    before = content[:open_idx].strip()
+    close_idx = _find_matching_close(content, open_idx, open_tag, close_tag)
+
+    if not before:
+        if close_idx != -1:
+            thinking = content[open_idx + len(open_tag) : close_idx].strip()
+            answer = content[close_idx + len(close_tag) :].strip()
+            return thinking, answer
+        return content[open_idx + len(open_tag) :].strip(), ""
+
+    if close_idx == -1:
+        return None, content
+
+    think_part = content[open_idx + len(open_tag) : close_idx].strip()
+    rest = content[close_idx + len(close_tag) :].strip()
+    if drop_stray_close_prefix and rest and close_tag in before:
+        answer = rest
+    elif before and rest:
+        answer = f"{before}\n{rest}"
+    else:
+        answer = before or rest
+    return think_part, answer
+
 SUPPORTED_DECONTAM_BENCHMARKS: tuple[str, ...] = ("arc_challenge", "hellaswag", "gsm8k")
 SUPPORTED_DTYPES: frozenset[str] = frozenset({"uint16", "uint32"})
 SUPPORTED_DOC_FORMATS: frozenset[str] = frozenset({"openr1_math"})
+_ALLOWED_MIX_TOP_KEYS: frozenset[str] = frozenset(
+    {
+        "domains",
+        "tokenizer",
+        "dtype",
+        "shard_size_tokens",
+        "shard_size",
+        "val_tokens",
+        "val_ratio",
+        "seed",
+        "output_dir",
+        "decontaminate_benchmarks",
+        "decontaminate_index",
+    }
+)
+_ALLOWED_DOMAIN_KEYS: frozenset[str] = frozenset(
+    {"name", "path", "weight", "text_field", "data_dirs", "format"}
+)
+
+
+class OpenR1MathDocument(str):
+    """Formatted ``openr1_math`` document carrying exact ``(prefix, trace, suffix)`` spans."""
+
+    openr1_spans: tuple[str, str, str]
+
+    def __new__(cls, prefix: str, trace: str, suffix: str) -> "OpenR1MathDocument":
+        text = f"{prefix}<|think|>{trace}<|/think|>{suffix}"
+        obj = super().__new__(cls, text)
+        obj.openr1_spans = (prefix, trace, suffix)
+        return obj
 
 
 @dataclass
@@ -72,15 +206,10 @@ def format_openr1_math_row(row: dict[str, Any]) -> str | None:
                     break
 
         if chosen is not None:
-            open_idx = chosen.find("<think>")
-            close_idx = (
-                chosen.find("</think>", open_idx + len("<think>"))
-                if open_idx != -1
-                else -1
-            )
-            if open_idx != -1 and close_idx != -1:
-                trace = chosen[open_idx + len("<think>") : close_idx].strip()
-                final_ans = chosen[close_idx + len("</think>") :].strip()
+            maybe_think, maybe_ans = split_inline_think(chosen, drop_stray_close_prefix=True)
+            if maybe_think is not None:
+                trace = maybe_think
+                final_ans = maybe_ans.strip()
                 if not final_ans:
                     final_ans = str(row.get("answer") or row.get("solution") or "").strip()
             else:
@@ -90,10 +219,15 @@ def format_openr1_math_row(row: dict[str, Any]) -> str | None:
         trace = str(row.get("trace") or row.get("reasoning") or row.get("solution") or "").strip()
         final_ans = str(row.get("answer") or "").strip()
 
-    formatted = f"Problem: {problem}\n\n<|think|>\n{trace}\n<|/think|>"
-    if final_ans:
-        formatted = f"{formatted}\n{final_ans}"
-    return formatted
+    if not trace and not final_ans:
+        return None
+
+    prefix = f"Problem: {problem}\n\n"
+    if not trace:
+        return f"{prefix}{final_ans}"
+    trace_span = f"\n{trace}\n"
+    suffix = f"\n{final_ans}" if final_ans else ""
+    return OpenR1MathDocument(prefix, trace_span, suffix)
 
 
 def _extract_row_text(row: dict[str, Any], text_field: str, doc_format: str | None) -> str | None:
@@ -119,7 +253,7 @@ def _iter_jsonl_documents(
     text_field: str,
     doc_format: str | None = None,
 ) -> Iterator[str]:
-    opener = gzip.open if path.suffix == ".gz" else open
+    opener = gzip.open if path.suffix.lower() == ".gz" else open
     with opener(path, "rt", encoding="utf-8", errors="ignore") as f:
         for line in f:
             line = line.strip()
@@ -246,12 +380,16 @@ def load_mix_config(path: str | Path) -> MixConfig:
     """Load a YAML data-mix config (supporting both full schema and legacy domain-only YAML)."""
     cfg_path = Path(path)
     with cfg_path.open("r", encoding="utf-8") as f:
-        raw = yaml.safe_load(f) or {}
+        loaded = yaml.load(f, Loader=_UniqueKeySafeLoader)
+    raw = {} if loaded is None else loaded
 
     if isinstance(raw, list):
         entries = raw
         meta_dict: dict[str, Any] = {}
     elif isinstance(raw, dict):
+        unknown_top = sorted(set(raw.keys()) - _ALLOWED_MIX_TOP_KEYS)
+        if unknown_top:
+            raise ValueError(f"Unknown top-level keys in mix config {cfg_path}: {unknown_top}")
         entries = raw.get("domains")
         meta_dict = raw
     else:
@@ -264,9 +402,32 @@ def load_mix_config(path: str | Path) -> MixConfig:
     for entry in entries:
         if not isinstance(entry, dict) or "name" not in entry or "path" not in entry:
             raise ValueError(f"Each domain entry needs 'name' and 'path', got {entry!r}")
-        w = float(entry.get("weight", 1.0))
-        if w <= 0.0:
-            raise ValueError(f"Domain weight must be > 0 for {entry['name']!r}, got {w}")
+        unknown_dom = sorted(set(entry.keys()) - _ALLOWED_DOMAIN_KEYS)
+        if unknown_dom:
+            raise ValueError(
+                f"Unknown keys in domain entry {entry.get('name')!r} of {cfg_path}: {unknown_dom}"
+            )
+        raw_name = entry["name"]
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise ValueError(f"Domain 'name' must be a non-empty string in {cfg_path}, got {raw_name!r}")
+        name = raw_name.strip()
+
+        raw_path = entry["path"]
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError(f"Domain 'path' must be a non-empty string for {name!r}, got {raw_path!r}")
+        dom_path = raw_path.strip()
+
+        raw_tf = entry.get("text_field", "text")
+        if not isinstance(raw_tf, str) or not raw_tf.strip():
+            raise ValueError(f"Domain 'text_field' must be a non-empty string for {name!r}, got {raw_tf!r}")
+        text_field = raw_tf
+
+        raw_w = entry.get("weight", 1.0)
+        if isinstance(raw_w, bool) or not isinstance(raw_w, (int, float)):
+            raise ValueError(f"Domain weight must be finite and > 0 for {name!r}, got {raw_w!r}")
+        w = float(raw_w)
+        if not (math.isfinite(w) and w > 0.0):
+            raise ValueError(f"Domain weight must be finite and > 0 for {name!r}, got {w}")
 
         raw_dirs = entry.get("data_dirs")
         if raw_dirs is None:
@@ -275,39 +436,68 @@ def load_mix_config(path: str | Path) -> MixConfig:
             data_dirs = tuple(raw_dirs)
         else:
             raise ValueError(
-                f"Domain 'data_dirs' must be a list of non-empty strings for {entry['name']!r}, got {raw_dirs!r}"
+                f"Domain 'data_dirs' must be a list of non-empty strings for {name!r}, got {raw_dirs!r}"
             )
 
         raw_fmt = entry.get("format")
-        doc_format = str(raw_fmt).strip() if raw_fmt is not None else None
+        if raw_fmt is not None and not isinstance(raw_fmt, str):
+            raise ValueError(f"Domain 'format' must be a string for {name!r}, got {raw_fmt!r}")
+        doc_format = raw_fmt.strip() if raw_fmt is not None else None
         if doc_format is not None and doc_format not in SUPPORTED_DOC_FORMATS:
             raise ValueError(
-                f"Unsupported domain format {doc_format!r} for {entry['name']!r}; "
+                f"Unsupported domain format {doc_format!r} for {name!r}; "
                 f"expected one of {sorted(SUPPORTED_DOC_FORMATS)}"
             )
 
         domains.append(
             DomainSpec(
-                name=str(entry["name"]).strip(),
-                path=str(entry["path"]).strip(),
+                name=name,
+                path=dom_path,
                 weight=w,
-                text_field=str(entry.get("text_field", "text")),
+                text_field=text_field,
                 data_dirs=data_dirs,
                 doc_format=doc_format,
             )
         )
 
-    shard_size_raw = meta_dict.get("shard_size_tokens", meta_dict.get("shard_size"))
-    shard_size_tokens = int(shard_size_raw) if shard_size_raw is not None else None
+    def _parse_opt_int(val: Any, field_name: str) -> int | None:
+        if val is None:
+            return None
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise ValueError(f"'{field_name}' must be an integer in {cfg_path}, got {val!r}")
+        return int(val)
 
-    val_tokens_raw = meta_dict.get("val_tokens")
-    val_tokens = int(val_tokens_raw) if val_tokens_raw is not None else None
+    def _parse_opt_float(val: Any, field_name: str) -> float | None:
+        if val is None:
+            return None
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"'{field_name}' must be a number in {cfg_path}, got {val!r}")
+        return float(val)
 
-    val_ratio_raw = meta_dict.get("val_ratio")
-    val_ratio = float(val_ratio_raw) if val_ratio_raw is not None else None
+    def _parse_opt_str(val: Any, field_name: str) -> str | None:
+        if val is None:
+            return None
+        if not isinstance(val, str):
+            raise ValueError(f"'{field_name}' must be a string in {cfg_path}, got {val!r}")
+        return val.strip()
 
-    seed_raw = meta_dict.get("seed")
-    seed = int(seed_raw) if seed_raw is not None else None
+    if "shard_size_tokens" in meta_dict and "shard_size" in meta_dict:
+        raise ValueError(
+            f"Conflicting aliases 'shard_size_tokens' and 'shard_size' in {cfg_path}; specify only one."
+        )
+    shard_size_key = "shard_size_tokens" if "shard_size_tokens" in meta_dict else "shard_size"
+    shard_size_tokens = _parse_opt_int(meta_dict.get(shard_size_key), shard_size_key)
+    if shard_size_tokens is not None and shard_size_tokens < 1:
+        raise ValueError(f"'{shard_size_key}' must be >= 1 in {cfg_path}, got {shard_size_tokens!r}")
+    val_tokens = _parse_opt_int(meta_dict.get("val_tokens"), "val_tokens")
+    if val_tokens is not None and val_tokens < 0:
+        raise ValueError(f"'val_tokens' must be >= 0 in {cfg_path}, got {val_tokens!r}")
+    val_ratio = _parse_opt_float(meta_dict.get("val_ratio"), "val_ratio")
+    if val_ratio is not None and not (math.isfinite(val_ratio) and 0.0 <= val_ratio <= 1.0):
+        raise ValueError(
+            f"'val_ratio' must be finite and in [0.0, 1.0] in {cfg_path}, got {val_ratio!r}"
+        )
+    seed = _parse_opt_int(meta_dict.get("seed"), "seed")
 
     raw_benches = meta_dict.get("decontaminate_benchmarks")
     if raw_benches is None:
@@ -319,17 +509,10 @@ def load_mix_config(path: str | Path) -> MixConfig:
     else:
         raise ValueError(f"Invalid 'decontaminate_benchmarks' value: {raw_benches!r}")
 
-    tok_raw = meta_dict.get("tokenizer")
-    tokenizer = str(tok_raw).strip() if tok_raw is not None else None
-
-    dtype_raw = meta_dict.get("dtype")
-    dtype = str(dtype_raw).strip() if dtype_raw is not None else None
-
-    out_raw = meta_dict.get("output_dir")
-    output_dir = str(out_raw).strip() if out_raw is not None else None
-
-    decontam_idx_raw = meta_dict.get("decontaminate_index")
-    decontam_index = str(decontam_idx_raw).strip() if decontam_idx_raw is not None else None
+    tokenizer = _parse_opt_str(meta_dict.get("tokenizer"), "tokenizer")
+    dtype = _parse_opt_str(meta_dict.get("dtype"), "dtype")
+    output_dir = _parse_opt_str(meta_dict.get("output_dir"), "output_dir")
+    decontam_index = _parse_opt_str(meta_dict.get("decontaminate_index"), "decontaminate_index")
 
     return MixConfig(
         domains=domains,
@@ -358,23 +541,27 @@ def validate_mix_config(
     seen_names: set[str] = set()
     weight_sum = 0.0
     for dom in cfg.domains:
-        if not dom.name:
+        if not isinstance(dom.name, str) or not dom.name.strip():
             raise ValueError("Domain name must be non-empty")
         if dom.name in seen_names:
             raise ValueError(f"Duplicate domain name: {dom.name!r}")
         seen_names.add(dom.name)
-        if not dom.path:
+        if not isinstance(dom.path, str) or not dom.path.strip():
             raise ValueError(f"Domain path must be non-empty for {dom.name!r}")
-        if dom.weight <= 0.0:
-            raise ValueError(f"Domain weight must be > 0 for {dom.name!r}, got {dom.weight}")
+        if (
+            isinstance(dom.weight, bool)
+            or not isinstance(dom.weight, (int, float))
+            or not (math.isfinite(dom.weight) and dom.weight > 0.0)
+        ):
+            raise ValueError(f"Domain weight must be finite and > 0 for {dom.name!r}, got {dom.weight!r}")
         if dom.doc_format is not None and dom.doc_format not in SUPPORTED_DOC_FORMATS:
             raise ValueError(
                 f"Unsupported format {dom.doc_format!r} for domain {dom.name!r}; "
                 f"expected one of {sorted(SUPPORTED_DOC_FORMATS)}"
             )
-        weight_sum += dom.weight
+        weight_sum += float(dom.weight)
 
-    if require_weights_sum_one and abs(weight_sum - 1.0) > 1e-6:
+    if require_weights_sum_one and (not math.isfinite(weight_sum) or abs(weight_sum - 1.0) > 1e-6):
         raise ValueError(
             f"Domain weights must sum to 1.0, got {weight_sum:.8f} "
             f"({{d.name: d.weight for d in cfg.domains}} = "
@@ -384,14 +571,29 @@ def validate_mix_config(
     if cfg.dtype is not None and cfg.dtype not in SUPPORTED_DTYPES:
         raise ValueError(f"dtype must be one of {sorted(SUPPORTED_DTYPES)}, got {cfg.dtype!r}")
 
-    if cfg.shard_size_tokens is not None and cfg.shard_size_tokens < 1:
-        raise ValueError(f"shard_size_tokens must be >= 1, got {cfg.shard_size_tokens}")
+    if cfg.shard_size_tokens is not None and (
+        isinstance(cfg.shard_size_tokens, bool)
+        or not isinstance(cfg.shard_size_tokens, int)
+        or cfg.shard_size_tokens < 1
+    ):
+        raise ValueError(f"shard_size_tokens must be >= 1, got {cfg.shard_size_tokens!r}")
 
-    if cfg.val_tokens is not None and cfg.val_tokens < 0:
-        raise ValueError(f"val_tokens must be >= 0, got {cfg.val_tokens}")
+    if cfg.val_tokens is not None and (
+        isinstance(cfg.val_tokens, bool)
+        or not isinstance(cfg.val_tokens, int)
+        or cfg.val_tokens < 0
+    ):
+        raise ValueError(f"val_tokens must be >= 0, got {cfg.val_tokens!r}")
 
-    if cfg.val_ratio is not None and not (0.0 <= cfg.val_ratio <= 1.0):
-        raise ValueError(f"val_ratio must be in [0.0, 1.0], got {cfg.val_ratio}")
+    if cfg.val_ratio is not None and (
+        isinstance(cfg.val_ratio, bool)
+        or not isinstance(cfg.val_ratio, (int, float))
+        or not (math.isfinite(cfg.val_ratio) and 0.0 <= cfg.val_ratio <= 1.0)
+    ):
+        raise ValueError(f"val_ratio must be finite and in [0.0, 1.0], got {cfg.val_ratio!r}")
+
+    if cfg.seed is not None and (isinstance(cfg.seed, bool) or not isinstance(cfg.seed, int)):
+        raise ValueError(f"seed must be an integer, got {cfg.seed!r}")
 
     for bench in cfg.decontaminate_benchmarks:
         if bench not in SUPPORTED_DECONTAM_BENCHMARKS and not Path(bench).is_file():

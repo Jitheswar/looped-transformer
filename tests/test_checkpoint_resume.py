@@ -456,14 +456,13 @@ def test_fsdp_dcp_checkpoint_resume(tmp_path: Path, optimizer_name: str) -> None
     """Real multi-rank FSDP + DCP checkpoint resume for both AdamW and HybridMuonAdamW.
 
     Under `torchrun` (`WORLD_SIZE > 1`), runs directly on NCCL across the launched ranks.
-    Under normal `pytest` (`WORLD_SIZE == 1`), spawns 2 real gloo processes (sharing GPU 0
-    when CUDA is available, or CPU otherwise) so FSDP sharding + mixed Muon/AdamW state keys
-    are genuinely exercised.
+    Under normal `pytest` (`WORLD_SIZE == 1`), spawns 2 real gloo processes (sharing GPU 0)
+    so FSDP sharding + mixed Muon/AdamW state keys are genuinely exercised.
     """
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for FSDP")
     env_world_size = int(os.environ.get("WORLD_SIZE", "1"))
     if env_world_size > 1:
-        if not torch.cuda.is_available():
-            pytest.skip("CUDA required for torchrun NCCL FSDP DCP test")
         rank = int(os.environ["RANK"])
         local_rank = int(os.environ["LOCAL_RANK"])
         world_size = env_world_size
@@ -558,6 +557,8 @@ def test_fsdp_dcp_checkpoint_resume(tmp_path: Path, optimizer_name: str) -> None
 @pytest.mark.parametrize("optimizer_name", ["muon", "adamw"])
 def test_fsdp_dcp_world_size_reshard_2_to_3_and_1(tmp_path: Path, optimizer_name: str) -> None:
     """Save FSDP+DCP checkpoint on 2 ranks, then load cleanly on 3 ranks, 1 rank, and non-dist."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for FSDP")
     if int(os.environ.get("WORLD_SIZE", "1")) > 1:
         pytest.skip("Spawns its own 2/3/1-rank process groups; skip when launched under torchrun")
 

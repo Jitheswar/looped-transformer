@@ -110,8 +110,11 @@ class MemmapShardDataset:
             raise FileNotFoundError(f"No {split} shards found in {self.data_dir}")
 
         self.shard_paths: list[Path] = shard_paths
-        self.shards: list[np.memmap] = [
-            np.memmap(p, dtype=self.np_dtype, mode="r") for p in self.shard_paths
+        self.shards: list[np.ndarray] = [
+            np.memmap(p, dtype=self.np_dtype, mode="r")
+            if p.stat().st_size > 0
+            else np.empty(0, dtype=self.np_dtype)
+            for p in self.shard_paths
         ]
         self.shard_lengths: list[int] = [int(s.shape[0]) for s in self.shards]
 

@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import gzip
 import json
+import math
 import random
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -23,6 +24,8 @@ from .chat_template import (
     encode_chat_example,
     pack_chat_examples,
 )
+from .config import VALID_DTYPES, VALID_OPTIMIZERS, VALID_STRATEGIES
+from .data_mix import _UniqueKeySafeLoader, split_inline_think
 from .tokenizer import LoopedTokenizer
 
 VALID_SFT_FORMATS: frozenset[str] = frozenset({"auto", "messages", "openr1_math", "sharegpt"})
@@ -59,18 +62,27 @@ class SFTDatasetSpec:
     config: str | None = None
 
     def __post_init__(self) -> None:
-        if not self.name or not self.name.strip():
+        if not isinstance(self.name, str) or not self.name.strip():
             raise ValueError("SFTDatasetSpec.name must be non-empty")
-        if not self.path or not self.path.strip():
+        if not isinstance(self.path, str) or not self.path.strip():
             raise ValueError(f"SFTDatasetSpec.path must be non-empty for {self.name!r}")
-        if self.weight <= 0.0:
+        if (
+            isinstance(self.weight, bool)
+            or not isinstance(self.weight, (int, float))
+            or not (math.isfinite(self.weight) and self.weight > 0.0)
+        ):
             raise ValueError(
-                f"SFTDatasetSpec.weight must be > 0 for {self.name!r}, got {self.weight}"
+                f"SFTDatasetSpec.weight must be finite and > 0 for {self.name!r}, got {self.weight!r}"
             )
-        if self.format not in VALID_SFT_FORMATS:
+        if not isinstance(self.format, str) or self.format not in VALID_SFT_FORMATS:
             raise ValueError(
                 f"Unsupported SFT format {self.format!r} for {self.name!r}; "
                 f"expected one of {sorted(VALID_SFT_FORMATS)}"
+            )
+        if self.split is not None and (not isinstance(self.split, str) or not self.split.strip()):
+            raise ValueError(
+                f"SFTDatasetSpec.split must be a non-empty string when specified for {self.name!r}, "
+                f"got {self.split!r}"
             )
 
 
@@ -117,21 +129,7 @@ def _parse_hf_spec(spec: str) -> tuple[str, str | None, str]:
 
 def _split_inline_think(content: str) -> tuple[str | None, str]:
     """Extract optional ``<think>...</think>`` or ``<|think|>...<|/think|>`` block."""
-    for open_tag, close_tag in (("<|think|>", "<|/think|>"), ("<think>", "</think>")):
-        open_idx = content.find(open_tag)
-        if open_idx == -1:
-            continue
-        close_idx = content.find(close_tag, open_idx + len(open_tag))
-        if close_idx == -1:
-            continue
-        before = content[:open_idx]
-        think_part = content[open_idx + len(open_tag) : close_idx]
-        rest = content[close_idx + len(close_tag) :]
-        thinking = think_part.strip()
-        answer = (before.strip() + "\n" + rest.strip()).strip() if before.strip() else rest.strip()
-        if thinking:
-            return thinking, answer
-    return None, content
+    return split_inline_think(content, drop_stray_close_prefix=False)
 
 
 def _extract_openr1_math_messages(row: Mapping[str, Any]) -> list[dict[str, str]] | None:
@@ -205,7 +203,8 @@ def _normalize_message_list(raw_messages: Any, role_key: str, content_key: str) 
             else:
                 parsed_think, parsed_content = _split_inline_think(content)
                 if parsed_think is not None:
-                    msg["thinking"] = parsed_think
+                    if parsed_think:
+                        msg["thinking"] = parsed_think
                     msg["content"] = parsed_content
             if msg["content"].strip() or msg.get("thinking"):
                 has_assistant = True
@@ -233,7 +232,7 @@ def normalize_chat_row(row: Mapping[str, Any], fmt: str = "auto") -> list[dict[s
 
 
 def _iter_local_jsonl_rows(path: Path) -> Iterator[dict[str, Any]]:
-    opener = gzip.open if path.suffix == ".gz" else open
+    opener = gzip.open if path.suffix.lower() == ".gz" else open
     with opener(path, "rt", encoding="utf-8", errors="ignore") as f:
         for line in f:
             stripped = line.strip()
@@ -259,6 +258,7 @@ def iter_chat_examples(
     spec: SFTDatasetSpec,
     *,
     repeat: bool = False,
+    _on_pass_complete: Callable[[], None] | None = None,
 ) -> Iterator[list[dict[str, str]]]:
     """Stream normalized chat conversations from a single ``SFTDatasetSpec``."""
     resolved_path, fmt = resolve_sft_source(spec)
@@ -276,6 +276,8 @@ def iter_chat_examples(
             if messages is not None:
                 emitted += 1
                 yield messages
+        if _on_pass_complete is not None:
+            _on_pass_complete()
         if not repeat or emitted == 0:
             break
 
@@ -287,20 +289,33 @@ def iter_weighted_chat_mixture(
     rank: int = 0,
     world_size: int = 1,
     repeat: bool = True,
+    _pass_counts: list[int] | None = None,
+    _exhausted: list[bool] | None = None,
 ) -> Iterator[list[dict[str, str]]]:
     """Yield conversations sampled from weighted dataset specs and sharded across ranks."""
     if not specs:
         raise ValueError("specs must be non-empty")
-    if world_size < 1:
-        raise ValueError(f"world_size must be >= 1, got {world_size}")
+    if world_size < 1 or not (0 <= rank < world_size):
+        raise ValueError(f"Invalid rank/world_size: rank={rank}, world_size={world_size}")
 
     # Every rank must draw the identical global mixture stream so `global_idx % world_size`
     # forms an exact partition with zero duplicates and zero skipped examples.
     rng = random.Random(seed)
     total_w = sum(s.weight for s in specs)
     weights = [s.weight / total_w for s in specs]
+
+    def _make_hook(idx: int) -> Callable[[], None] | None:
+        if _pass_counts is None:
+            return None
+
+        def _hook() -> None:
+            _pass_counts[idx] += 1
+
+        return _hook
+
     iters: list[Iterator[list[dict[str, str]]] | None] = [
-        iter_chat_examples(s, repeat=repeat) for s in specs
+        iter_chat_examples(s, repeat=repeat, _on_pass_complete=_make_hook(i))
+        for i, s in enumerate(specs)
     ]
 
     global_idx = 0
@@ -319,6 +334,8 @@ def iter_weighted_chat_mixture(
             messages = next(it)
         except StopIteration:
             iters[chosen] = None
+            if _exhausted is not None:
+                _exhausted[chosen] = True
             continue
 
         if (global_idx % world_size) == rank:
@@ -347,6 +364,8 @@ class SFTBatchLoader:
             raise ValueError(f"batch_size must be >= 1, got {batch_size}")
         if seq_len < 1:
             raise ValueError(f"seq_len must be >= 1, got {seq_len}")
+        if world_size < 1 or not (0 <= rank < world_size):
+            raise ValueError(f"Invalid rank/world_size: rank={rank}, world_size={world_size}")
         self.specs = list(specs)
         self.tokenizer = tokenizer
         self.batch_size = int(batch_size)
@@ -362,14 +381,18 @@ class SFTBatchLoader:
         self._seq_iter = self._build_sequence_iter()
 
     def _build_sequence_iter(self) -> Iterator[tuple[list[int], list[int]]]:
-        conv_iter = iter_weighted_chat_mixture(
-            self.specs,
-            seed=self.seed,
-            rank=self.rank,
-            world_size=self.world_size,
-            repeat=self.repeat,
-        )
+        pass_counts = [0] * len(self.specs)
+        exhausted = [False] * len(self.specs)
         if self.packing:
+            conv_iter = iter_weighted_chat_mixture(
+                self.specs,
+                seed=self.seed,
+                rank=self.rank,
+                world_size=self.world_size,
+                repeat=self.repeat,
+                _pass_counts=pass_counts,
+                _exhausted=exhausted,
+            )
             return pack_chat_examples(
                 conv_iter,
                 self.tokenizer,
@@ -378,16 +401,98 @@ class SFTBatchLoader:
                 skip_empty_loss=True,
             )
 
+        # Pull the global deterministic stream and shard by global_idx % world_size here so
+        # all ranks agree deterministically on whether any valid example exists (avoiding
+        # false-positive crashes when valid draws hash to other ranks and avoiding hangs when
+        # one dataset is empty while others are oversized).
+        global_conv_iter = iter_weighted_chat_mixture(
+            self.specs,
+            seed=self.seed,
+            rank=0,
+            world_size=1,
+            repeat=self.repeat,
+            _pass_counts=pass_counts,
+            _exhausted=exhausted,
+        )
+
+        def _probe_spec(spec: SFTDatasetSpec) -> tuple[bool, bool]:
+            """Return ``(has_any_example, has_valid_example)`` for ``spec``."""
+            resolved_path, _ = resolve_sft_source(spec)
+            is_hf = resolved_path.startswith("hf:")
+            max_rows = 256 if is_hf else None
+            has_any = False
+            for idx, messages in enumerate(iter_chat_examples(spec, repeat=False)):
+                has_any = True
+                p_inp, p_lbl = encode_chat_example(
+                    messages,
+                    self.tokenizer,
+                    seq_len=self.seq_len,
+                    pad_to_seq_len=True,
+                )
+                if len(p_inp) == self.seq_len and any(y != IGNORE_INDEX for y in p_lbl):
+                    return True, True
+                if max_rows is not None and idx + 1 >= max_rows:
+                    return True, True
+            return has_any, False
+
         def _padded_iter() -> Iterator[tuple[list[int], list[int]]]:
-            for messages in conv_iter:
+            yielded_any = False
+            global_valid_seen = False
+            probed: list[tuple[bool, bool] | None] = [None] * len(self.specs)
+            consecutive_invalid = 0
+            max_unprobed_invalid = max(64, len(self.specs) * self.world_size * 16)
+            for global_idx, messages in enumerate(global_conv_iter):
+                is_my_rank = (global_idx % self.world_size) == self.rank
+                if not is_my_rank and global_valid_seen:
+                    continue
                 inp, lbl = encode_chat_example(
                     messages,
                     self.tokenizer,
                     seq_len=self.seq_len,
                     pad_to_seq_len=True,
                 )
-                if len(inp) == self.seq_len and any(y != IGNORE_INDEX for y in lbl):
-                    yield inp, lbl
+                is_valid = len(inp) == self.seq_len and any(y != IGNORE_INDEX for y in lbl)
+                if is_valid:
+                    global_valid_seen = True
+                    if is_my_rank:
+                        yielded_any = True
+                        consecutive_invalid = 0
+                        yield inp, lbl
+                elif self.repeat and not yielded_any:
+                    consecutive_invalid += 1
+                    if not global_valid_seen:
+                        if any(c >= 1 for c in pass_counts) or consecutive_invalid >= max_unprobed_invalid:
+                            for i, spec in enumerate(self.specs):
+                                if pass_counts[i] == 0 and not exhausted[i] and probed[i] is None:
+                                    probed[i] = _probe_spec(spec)
+                        if all(
+                            c >= 1 or ex or (pr is not None and not pr[1])
+                            for c, ex, pr in zip(pass_counts, exhausted, probed)
+                        ):
+                            raise RuntimeError(
+                                f"SFTBatchLoader produced zero valid examples with unmasked assistant "
+                                f"tokens after completing full passes over all datasets "
+                                f"(seq_len={self.seq_len}, packing={self.packing})."
+                            )
+                    if any(c >= self.world_size for c in pass_counts):
+                        for i, spec in enumerate(self.specs):
+                            if pass_counts[i] == 0 and not exhausted[i] and probed[i] is None:
+                                probed[i] = _probe_spec(spec)
+                    active_indices = [
+                        i
+                        for i, (ex, pr) in enumerate(zip(exhausted, probed))
+                        if not ex and (pr is None or pr[0])
+                    ]
+                    if (
+                        len(active_indices) == 1
+                        and pass_counts[active_indices[0]] >= self.world_size
+                    ):
+                        raise RuntimeError(
+                            f"SFTBatchLoader produced zero valid examples with unmasked assistant "
+                            f"tokens for rank {self.rank}/{self.world_size} after {self.world_size} "
+                            f"passes over the sole active dataset "
+                            f"(seq_len={self.seq_len}, packing={self.packing})."
+                        )
 
         return _padded_iter()
 
@@ -427,6 +532,9 @@ class SFTBatchLoader:
             "examples_consumed": self.examples_consumed,
             "seed": self.seed,
             "packing": self.packing,
+            "world_size": self.world_size,
+            "rank": self.rank,
+            "seq_len": self.seq_len,
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
@@ -440,12 +548,29 @@ class SFTBatchLoader:
                 f"SFT resume packing mismatch: checkpoint has packing={state['packing']!r}, "
                 f"current config has packing={self.packing!r}. Use the matching packing setting or start fresh."
             )
+        if "world_size" in state and int(state["world_size"]) != self.world_size:
+            raise ValueError(
+                f"SFT resume world_size mismatch: checkpoint has world_size={state['world_size']!r}, "
+                f"current config has world_size={self.world_size!r}. Use the matching world_size or start fresh."
+            )
+        if "rank" in state and int(state["rank"]) != self.rank:
+            raise ValueError(
+                f"SFT resume rank mismatch: checkpoint has rank={state['rank']!r}, "
+                f"current config has rank={self.rank!r}."
+            )
+        if "seq_len" in state and int(state["seq_len"]) != self.seq_len:
+            raise ValueError(
+                f"SFT resume seq_len mismatch: checkpoint has seq_len={state['seq_len']!r}, "
+                f"current config has seq_len={self.seq_len!r}. Use the matching --seq-len or start fresh."
+            )
         target_batches = int(state.get("batches_emitted", 0))
+        to_skip = int(state.get("examples_consumed", target_batches * self.batch_size))
+        if to_skip < 0:
+            raise ValueError(f"examples_consumed must be >= 0, got {to_skip}")
         self.batches_emitted = 0
         self.examples_consumed = 0
         self._seq_iter = self._build_sequence_iter()
         # Advance the sequence iterator directly without allocating unused tensors.
-        to_skip = target_batches * self.batch_size
         for _ in range(to_skip):
             try:
                 _ = next(self._seq_iter)
@@ -507,6 +632,109 @@ class SFTConfig:
     log_interval: int = 10
     seed: int = 42
 
+    def __post_init__(self) -> None:
+        def _require_bool(val: Any, name: str) -> None:
+            if not isinstance(val, bool):
+                raise ValueError(f"{name} must be a bool, got {val!r}")
+
+        def _require_int(val: Any, name: str, min_val: int | None = None) -> None:
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError(f"{name} must be an integer, got {val!r}")
+            if min_val is not None and val < min_val:
+                raise ValueError(f"{name} must be >= {min_val}, got {val!r}")
+
+        def _require_float(val: Any, name: str) -> float:
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                raise ValueError(f"{name} must be a finite number, got {val!r}")
+            return float(val)
+
+        if not isinstance(self.tokenizer, str) or not self.tokenizer.strip():
+            raise ValueError(f"tokenizer must be a non-empty string, got {self.tokenizer!r}")
+        _require_int(self.batch_size, "batch_size", 1)
+        _require_int(self.seq_len, "seq_len", 1)
+        if not (_require_float(self.lr, "lr") > 0.0):
+            raise ValueError(f"lr must be finite and > 0, got {self.lr!r}")
+        if self.muon_lr is not None and not (_require_float(self.muon_lr, "muon_lr") > 0.0):
+            raise ValueError(f"muon_lr must be finite and > 0, got {self.muon_lr!r}")
+        min_lr_ratio = _require_float(self.min_lr_ratio, "min_lr_ratio")
+        if not (0.0 <= min_lr_ratio <= 1.0):
+            raise ValueError(f"min_lr_ratio must be finite and in [0.0, 1.0], got {self.min_lr_ratio!r}")
+        if not (_require_float(self.weight_decay, "weight_decay") >= 0.0):
+            raise ValueError(f"weight_decay must be finite and >= 0, got {self.weight_decay!r}")
+        if self.muon_weight_decay is not None and not (
+            _require_float(self.muon_weight_decay, "muon_weight_decay") >= 0.0
+        ):
+            raise ValueError(
+                f"muon_weight_decay must be finite and >= 0, got {self.muon_weight_decay!r}"
+            )
+        muon_momentum = _require_float(self.muon_momentum, "muon_momentum")
+        if not (0.0 <= muon_momentum < 1.0):
+            raise ValueError(f"muon_momentum must be finite and in [0, 1), got {self.muon_momentum!r}")
+        _require_int(self.muon_ns_steps, "muon_ns_steps", 1)
+        beta1 = _require_float(self.beta1, "beta1")
+        if not (0.0 <= beta1 < 1.0):
+            raise ValueError(f"beta1 must be finite and in [0, 1), got {self.beta1!r}")
+        beta2 = _require_float(self.beta2, "beta2")
+        if not (0.0 <= beta2 < 1.0):
+            raise ValueError(f"beta2 must be finite and in [0, 1), got {self.beta2!r}")
+        if not isinstance(self.optimizer, str) or self.optimizer not in VALID_OPTIMIZERS:
+            raise ValueError(
+                f"optimizer must be one of {sorted(VALID_OPTIMIZERS)}, got {self.optimizer!r}"
+            )
+        _require_int(self.warmup_steps, "warmup_steps", 0)
+        _require_int(self.max_steps, "max_steps", 1)
+        if not (_require_float(self.grad_clip, "grad_clip") >= 0.0):
+            raise ValueError(f"grad_clip must be finite and >= 0, got {self.grad_clip!r}")
+        if self.dtype == "float16":
+            raise ValueError(
+                "dtype 'float16' is not supported for training (no GradScaler / loss scaling is "
+                f"wired); use one of {sorted(VALID_DTYPES)}"
+            )
+        if not isinstance(self.dtype, str) or self.dtype not in VALID_DTYPES:
+            raise ValueError(f"dtype must be one of {sorted(VALID_DTYPES)}, got {self.dtype!r}")
+        if not isinstance(self.distributed_strategy, str) or self.distributed_strategy not in VALID_STRATEGIES:
+            raise ValueError(
+                f"distributed_strategy must be one of {sorted(VALID_STRATEGIES)}, "
+                f"got {self.distributed_strategy!r}"
+            )
+        _require_bool(self.compile_model, "compile_model")
+        if not isinstance(self.compile_mode, str) or not self.compile_mode.strip():
+            raise ValueError(f"compile_mode must be a non-empty string, got {self.compile_mode!r}")
+        _require_bool(self.activation_checkpointing, "activation_checkpointing")
+        _require_bool(self.packing, "packing")
+        _require_bool(self.disable_mtp, "disable_mtp")
+        if not (_require_float(self.core_norm_post_lr_mult, "core_norm_post_lr_mult") > 0.0):
+            raise ValueError(
+                f"core_norm_post_lr_mult must be finite and > 0, got {self.core_norm_post_lr_mult!r}"
+            )
+        if self.r_min is not None:
+            _require_int(self.r_min, "r_min", 1)
+        if self.r_max is not None:
+            _require_int(self.r_max, "r_max", 1)
+        if self.r_min is not None and self.r_max is not None and self.r_max < self.r_min:
+            raise ValueError(f"r_max ({self.r_max}) must be >= r_min ({self.r_min})")
+        if self.r_mean is not None and not (_require_float(self.r_mean, "r_mean") > 0.0):
+            raise ValueError(f"r_mean must be finite and > 0, got {self.r_mean!r}")
+        if self.r_sigma is not None and not (_require_float(self.r_sigma, "r_sigma") >= 0.0):
+            raise ValueError(f"r_sigma must be finite and >= 0, got {self.r_sigma!r}")
+        if self.k_bptt is not None:
+            _require_int(self.k_bptt, "k_bptt", 1)
+        if self.aux_depth_loss_weight is not None and not (
+            _require_float(self.aux_depth_loss_weight, "aux_depth_loss_weight") >= 0.0
+        ):
+            raise ValueError(
+                f"aux_depth_loss_weight must be finite and >= 0, got {self.aux_depth_loss_weight!r}"
+            )
+        _require_int(self.eval_interval, "eval_interval", 0)
+        _require_int(self.eval_batches, "eval_batches", 1)
+        _require_int(self.checkpoint_interval, "checkpoint_interval", 0)
+        _require_int(self.keep_last_n, "keep_last_n", 1)
+        _require_int(self.log_interval, "log_interval", 1)
+        _require_int(self.seed, "seed")
+
+
+_ALLOWED_SFT_DATASET_KEYS: frozenset[str] = frozenset(SFTDatasetSpec.__dataclass_fields__.keys())
+
 
 def _parse_dataset_specs(raw_list: Any, label: str) -> list[SFTDatasetSpec]:
     if raw_list is None:
@@ -517,16 +745,39 @@ def _parse_dataset_specs(raw_list: Any, label: str) -> list[SFTDatasetSpec]:
     for entry in raw_list:
         if not isinstance(entry, Mapping):
             raise ValueError(f"Each entry in '{label}' must be a mapping, got {entry!r}")
+        unknown = sorted(set(entry.keys()) - _ALLOWED_SFT_DATASET_KEYS)
+        if unknown:
+            raise ValueError(f"Unknown keys in '{label}' entry: {unknown}")
         if "name" not in entry or "path" not in entry:
             raise ValueError(f"Each entry in '{label}' requires 'name' and 'path', got {entry!r}")
+        raw_name = entry["name"]
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise ValueError(f"Entry 'name' in '{label}' must be a non-empty string, got {raw_name!r}")
+        raw_path = entry["path"]
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError(f"Entry 'path' in '{label}' must be a non-empty string, got {raw_path!r}")
+        raw_w = entry.get("weight", 1.0)
+        if isinstance(raw_w, bool) or not isinstance(raw_w, (int, float)):
+            raise ValueError(f"Entry 'weight' in '{label}' must be a number, got {raw_w!r}")
+        raw_fmt = entry.get("format", "auto")
+        if not isinstance(raw_fmt, str):
+            raise ValueError(f"Entry 'format' in '{label}' must be a string, got {raw_fmt!r}")
+        raw_split = entry.get("split")
+        if raw_split is not None and (not isinstance(raw_split, str) or not raw_split.strip()):
+            raise ValueError(
+                f"Entry 'split' in '{label}' must be a non-empty string, got {raw_split!r}"
+            )
+        raw_cfg = entry.get("config")
+        if raw_cfg is not None and not isinstance(raw_cfg, str):
+            raise ValueError(f"Entry 'config' in '{label}' must be a string, got {raw_cfg!r}")
         specs.append(
             SFTDatasetSpec(
-                name=str(entry["name"]).strip(),
-                path=str(entry["path"]).strip(),
-                weight=float(entry.get("weight", 1.0)),
-                format=str(entry.get("format", "auto")).strip(),
-                split=str(entry["split"]).strip() if entry.get("split") is not None else None,
-                config=str(entry["config"]).strip() if entry.get("config") is not None else None,
+                name=raw_name.strip(),
+                path=raw_path.strip(),
+                weight=float(raw_w),
+                format=raw_fmt.strip(),
+                split=raw_split.strip() if raw_split is not None else None,
+                config=raw_cfg.strip() if raw_cfg is not None else None,
             )
         )
     return specs
@@ -536,21 +787,53 @@ def load_sft_config(path: str | Path) -> SFTConfig:
     """Load an ``SFTConfig`` from YAML without importing ``datasets``."""
     cfg_path = Path(path)
     with cfg_path.open("r", encoding="utf-8") as f:
-        raw = yaml.safe_load(f) or {}
+        loaded = yaml.load(f, Loader=_UniqueKeySafeLoader)
+    raw = {} if loaded is None else loaded
     if not isinstance(raw, dict):
         raise ValueError(f"Expected YAML mapping in {cfg_path}")
 
-    sft_section = raw.get("sft") if isinstance(raw.get("sft"), dict) else raw
-    allowed = {f.name for f in SFTConfig.__dataclass_fields__.values()} - {
-        "datasets",
-        "val_datasets",
-        "tokenizer",
-    }
-    kwargs: dict[str, Any] = {k: v for k, v in sft_section.items() if k in allowed}
+    all_sft_fields = set(SFTConfig.__dataclass_fields__.keys())
+    allowed_hparams = all_sft_fields - {"datasets", "val_datasets", "tokenizer"}
+
+    if "sft" in raw:
+        extra_top = sorted(set(raw.keys()) - {"sft", "datasets", "val_datasets", "tokenizer"})
+        if extra_top:
+            raise ValueError(f"Unknown top-level YAML keys in {cfg_path}: {extra_top}")
+        sft_raw = raw["sft"]
+        if sft_raw is None:
+            sft_section: dict[str, Any] = {}
+        elif not isinstance(sft_raw, dict):
+            raise ValueError(
+                f"YAML section 'sft' in {cfg_path} must be a mapping, got {type(sft_raw).__name__}"
+            )
+        else:
+            sft_section = sft_raw
+        unknown_sft = sorted(set(sft_section.keys()) - (allowed_hparams | {"tokenizer"}))
+        if unknown_sft:
+            raise ValueError(f"Unknown keys in YAML 'sft' section of {cfg_path}: {unknown_sft}")
+    else:
+        unknown_flat = sorted(set(raw.keys()) - all_sft_fields)
+        if unknown_flat:
+            raise ValueError(f"Unknown keys in SFT YAML {cfg_path}: {unknown_flat}")
+        sft_section = raw
+
+    kwargs: dict[str, Any] = {k: v for k, v in sft_section.items() if k in allowed_hparams}
+    if "tokenizer" in raw and "tokenizer" in sft_section and sft_section is not raw:
+        if raw["tokenizer"] != sft_section["tokenizer"]:
+            raise ValueError(
+                f"Conflicting 'tokenizer' values at top-level ({raw['tokenizer']!r}) and "
+                f"'sft' section ({sft_section['tokenizer']!r}) in {cfg_path}"
+            )
     if "tokenizer" in raw:
-        kwargs["tokenizer"] = str(raw["tokenizer"])
+        if not isinstance(raw["tokenizer"], str) or not raw["tokenizer"].strip():
+            raise ValueError(f"'tokenizer' in {cfg_path} must be a non-empty string, got {raw['tokenizer']!r}")
+        kwargs["tokenizer"] = raw["tokenizer"]
     elif "tokenizer" in sft_section:
-        kwargs["tokenizer"] = str(sft_section["tokenizer"])
+        if not isinstance(sft_section["tokenizer"], str) or not sft_section["tokenizer"].strip():
+            raise ValueError(
+                f"'tokenizer' in {cfg_path} must be a non-empty string, got {sft_section['tokenizer']!r}"
+            )
+        kwargs["tokenizer"] = sft_section["tokenizer"]
 
     datasets_specs = _parse_dataset_specs(raw.get("datasets"), "datasets")
     val_specs = _parse_dataset_specs(raw.get("val_datasets"), "val_datasets")

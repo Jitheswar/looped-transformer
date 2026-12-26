@@ -128,11 +128,17 @@ def _build_optimizer(model: torch.nn.Module, train_cfg: TrainConfig) -> torch.op
 
 def _format_md_table(results_md: Path, record: dict[str, Any]) -> None:
     results_md.parent.mkdir(parents=True, exist_ok=True)
+    flags = record.get("flags") or {}
+    arch = (
+        f"{int(flags.get('prelude_layers', 2))}-"
+        f"{int(flags.get('core_layers', 4))}-"
+        f"{int(flags.get('coda_layers', 2))}"
+    )
     header = (
         "# Controlled Local Ablation Results\n\n"
         "Hardware: local GPU (RTX 3050 6GB), deterministic seed & fixed token budget "
         "on `data/wikitext103_ablate` (WikiText-103 raw, GPT-2 BPE, vocab=50304).\n\n"
-        "Model: Prelude-Core-Coda `2-4-2`, `d_model=256`, `n_heads=4`, `n_kv_heads=2`, "
+        f"Model: Prelude-Core-Coda `{arch}`, `d_model=256`, `n_heads=4`, `n_kv_heads=2`, "
         "`mlp_hidden_dim=688`, `tie_word_embeddings=True`, `r_min=2`, `r_max=32`, "
         "`r_mean=12.0`, `k_bptt=8`, `aux_w=0.1`, `bf16` + module-level `torch.compile`.\n\n"
         "| Run | Params | Tokens | ppl r=4 | ppl r=8 | ppl r=16 | ppl r=32 | ppl r=64 | "
@@ -256,6 +262,7 @@ def main() -> None:
 
     train_cfg = TrainConfig(
         batch_size=args.batch_size,
+        grad_accum=args.grad_accum,
         seq_len=args.seq_len,
         lr=args.lr,
         weight_decay=0.1,
@@ -327,15 +334,16 @@ def main() -> None:
     # Explicit compile warmup exercising both warmup>0 (r=12>k_bptt=8) and warmup==0 (r=6<=k_bptt=8)
     # without advancing training weights/data/depth RNG.
     if train_cfg.compile_model and device.type == "cuda":
-        w_x = torch.randint(0, model_cfg.vocab_size, (args.batch_size, args.seq_len), device=device)
-        w_y = torch.randint(0, model_cfg.vocab_size, (args.batch_size, args.seq_len), device=device)
-        for w_r, w_aux in ((12, 8), (6, 3)):
-            optimizer.zero_grad(set_to_none=True)
-            with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
-                w_out = tbptt_forward_and_loss(
-                    model, w_x, w_y, model_cfg, num_steps=w_r, aux_step_idx=w_aux, k_bptt=model_cfg.k_bptt
-                )
-            w_out.loss.backward()
+        with torch.random.fork_rng(devices=[device]):
+            w_x = torch.randint(0, model_cfg.vocab_size, (args.batch_size, args.seq_len), device=device)
+            w_y = torch.randint(0, model_cfg.vocab_size, (args.batch_size, args.seq_len), device=device)
+            for w_r, w_aux in ((12, 8), (6, 3)):
+                optimizer.zero_grad(set_to_none=True)
+                with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
+                    w_out = tbptt_forward_and_loss(
+                        model, w_x, w_y, model_cfg, num_steps=w_r, aux_step_idx=w_aux, k_bptt=model_cfg.k_bptt
+                    )
+                w_out.loss.backward()
         optimizer.zero_grad(set_to_none=True)
         torch.cuda.synchronize(device)
         torch._dynamo.utils.counters.clear()

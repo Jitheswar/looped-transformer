@@ -313,7 +313,6 @@ def test_halting_probe_coda_default(tmp_path: Path) -> None:
     import subprocess
     import sys
 
-    from looped_tf.eval_adapter import LoopedTFHarnessLM
     from looped_tf.halting import ContinuousDepthBatcher
 
     cfg = LoopedTransformerConfig(
@@ -336,6 +335,22 @@ def test_halting_probe_coda_default(tmp_path: Path) -> None:
     assert cdb_default.halting_probe == "coda"
     cdb_ll = ContinuousDepthBatcher(model, max_active_slots=2, halting_probe="logit_lens")
     assert cdb_ll.halting_probe == "logit_lens"
+
+    # CLI bench_cdb.py exposes --halting-probe defaulting to "coda" with "logit_lens" opt-in.
+    bench_src = (REPO_ROOT / "scripts" / "bench_cdb.py").read_text(encoding="utf-8")
+    assert '"--halting-probe"' in bench_src
+    bench_help = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "bench_cdb.py"), "--help"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert "--halting-probe" in bench_help
+    assert "logit_lens" in bench_help
+
+    # Guard optional lm-eval harness and eval_sweep.py checks.
+    pytest.importorskip("lm_eval")
+    from looped_tf.eval_adapter import LoopedTFHarnessLM
 
     # LoopedTFHarnessLM defaults to "coda", keeps "logit_lens" opt-in.
     sig = inspect.signature(LoopedTFHarnessLM.__init__)
@@ -368,18 +383,17 @@ def test_halting_probe_coda_default(tmp_path: Path) -> None:
     assert lm_ll.halting_probe == "logit_lens"
     assert lm_ll.get_eval_stats()["halting_probe"] == "logit_lens"
 
-    # CLI scripts expose --halting-probe defaulting to "coda" with "logit_lens" opt-in.
-    for script_name in ("bench_cdb.py", "eval_sweep.py"):
-        src = (REPO_ROOT / "scripts" / script_name).read_text(encoding="utf-8")
-        assert '"--halting-probe"' in src
-        help_out = subprocess.run(
-            [sys.executable, str(REPO_ROOT / "scripts" / script_name), "--help"],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-        assert "--halting-probe" in help_out
-        assert "logit_lens" in help_out
+    # CLI eval_sweep.py exposes --halting-probe defaulting to "coda" with "logit_lens" opt-in.
+    eval_src = (REPO_ROOT / "scripts" / "eval_sweep.py").read_text(encoding="utf-8")
+    assert '"--halting-probe"' in eval_src
+    eval_help = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "eval_sweep.py"), "--help"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert "--halting-probe" in eval_help
+    assert "logit_lens" in eval_help
 
 
 def test_core_norm_post_init_and_lr_mult_knobs() -> None:

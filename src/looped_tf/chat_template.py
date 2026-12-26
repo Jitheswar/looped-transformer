@@ -119,7 +119,8 @@ def format_assistant_content(content: str, thinking: str | None = None) -> str:
 
 def _message_parts(message: Mapping[str, Any]) -> tuple[str, str | None, str]:
     role = _validate_role(message.get("role"))
-    content = str(message.get("content", ""))
+    raw_content = message.get("content")
+    content = "" if raw_content is None else str(raw_content)
     thinking_str: str | None = None
     if role == "assistant":
         thinking = message.get("thinking")

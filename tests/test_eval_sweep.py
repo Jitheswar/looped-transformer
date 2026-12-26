@@ -7,7 +7,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import torch
+
+pytest.importorskip("lm_eval")
 
 from looped_tf.config import LoopedTransformerConfig
 from looped_tf.model import PreludeCoreCodaLM

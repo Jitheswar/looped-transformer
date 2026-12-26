@@ -95,44 +95,112 @@ fi
 if [[ "${HAS_OUTPUT_DIR}" -eq 0 ]]; then
     FINAL_ARGS+=("--output-dir" "${OUTPUT_DIR}")
 fi
-FINAL_ARGS+=("${FORWARD_ARGS[@]}")
-
-# Auto-detect latest resumable checkpoint in --output-dir unless disabled or overridden.
 if [[ "${NO_RESUME}" -eq 0 && "${HAS_RESUME}" -eq 0 ]]; then
-    CKPT_ROOT="${OUTPUT_DIR}/checkpoints"
-    LATEST_CKPT=""
-    if [[ -f "${CKPT_ROOT}/latest.txt" ]]; then
-        REL_NAME="$(head -n 1 "${CKPT_ROOT}/latest.txt" | tr -d '[:space:]')"
-        if [[ -n "${REL_NAME}" && -f "${CKPT_ROOT}/${REL_NAME}/trainer_state.pt" ]]; then
-            LATEST_CKPT="${CKPT_ROOT}/${REL_NAME}"
-        fi
-    fi
-    if [[ -z "${LATEST_CKPT}" && -d "${CKPT_ROOT}" ]]; then
-        CANDIDATE="$(find "${CKPT_ROOT}" -maxdepth 1 -type d -name 'step_*' | sort | tail -n 1 || true)"
-        if [[ -n "${CANDIDATE}" && -f "${CANDIDATE}/trainer_state.pt" ]]; then
-            LATEST_CKPT="${CANDIDATE}"
-        fi
-    fi
-    if [[ -n "${LATEST_CKPT}" ]]; then
-        echo "[launch_pilot] Auto-resuming from ${LATEST_CKPT}"
-        FINAL_ARGS+=("--resume" "${LATEST_CKPT}")
-    fi
+    FINAL_ARGS+=("--resume" "auto")
 fi
+FINAL_ARGS+=("${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}")
+
+LAUNCH_CMD=("${TORCHRUN}" "--standalone" "--nproc_per_node=${NUM_GPUS}" "scripts/train.py" "${FINAL_ARGS[@]}")
+
+PREEMPT_GRACE_SECONDS="${PREEMPT_GRACE_SECONDS:-300}"
+PREEMPT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/looped_tf_preempt.XXXXXX")"
+export LOOPED_TF_PREEMPT_FILE="${PREEMPT_DIR}/stop"
+export LOOPED_TF_PREEMPT_DONE_FILE="${PREEMPT_DIR}/done"
+
+cleanup_preempt_dir() {
+    rm -rf "${PREEMPT_DIR}"
+}
+trap cleanup_preempt_dir EXIT
 
 CHILD_PID=""
-forward_signal() {
-    local sig="$1"
-    if [[ -n "${CHILD_PID}" ]] && kill -0 "${CHILD_PID}" 2>/dev/null; then
-        echo "[launch_pilot] Received ${sig}; forwarding to torchrun (pid=${CHILD_PID})..." >&2
-        kill -"${sig}" "${CHILD_PID}" 2>/dev/null || true
-        wait "${CHILD_PID}" 2>/dev/null || true
-    fi
-    exit 143
-}
-trap 'forward_signal TERM' TERM
-trap 'forward_signal INT' INT
+PREEMPT_REQUESTED=0
+SIGNALED_WORKERS=0
 
-echo "[launch_pilot] Launching: ${TORCHRUN} --standalone --nproc_per_node=${NUM_GPUS} scripts/train.py ${FINAL_ARGS[*]}"
-"${TORCHRUN}" --standalone --nproc_per_node="${NUM_GPUS}" scripts/train.py "${FINAL_ARGS[@]}" &
+list_child_pids() {
+    local parent="$1"
+    ps -o pid= --ppid "${parent}" 2>/dev/null | awk '{print $1}' || true
+}
+
+signal_workers_usr1() {
+    if [[ -z "${CHILD_PID}" ]]; then
+        return
+    fi
+    local pids
+    pids="$(list_child_pids "${CHILD_PID}")"
+    if [[ -n "${pids}" ]]; then
+        local wpid
+        for wpid in ${pids}; do
+            kill -USR1 "${wpid}" 2>/dev/null || true
+        done
+        SIGNALED_WORKERS=1
+        echo "[launch_pilot] Signaled workers with USR1: ${pids//$'\n'/ }" >&2
+    fi
+}
+
+handle_preempt() {
+    local sig="$1"
+    PREEMPT_REQUESTED=1
+    : > "${LOOPED_TF_PREEMPT_FILE}"
+    echo "[launch_pilot] Received ${sig}; initiating graceful preemption save (grace=${PREEMPT_GRACE_SECONDS}s)..." >&2
+    if [[ "${SIGNALED_WORKERS}" -eq 0 ]]; then
+        signal_workers_usr1
+    fi
+}
+
+handle_int() {
+    PREEMPT_REQUESTED=1
+    : > "${LOOPED_TF_PREEMPT_FILE}"
+    echo "[launch_pilot] Received INT; initiating graceful shutdown..." >&2
+    if [[ "${SIGNALED_WORKERS}" -eq 0 ]]; then
+        signal_workers_usr1
+    fi
+    if [[ "${SIGNALED_WORKERS}" -eq 0 && -n "${CHILD_PID}" ]] && kill -0 "${CHILD_PID}" 2>/dev/null; then
+        kill -INT "${CHILD_PID}" 2>/dev/null || true
+    fi
+}
+
+trap 'handle_preempt TERM' TERM
+trap 'handle_preempt USR1' USR1
+trap 'handle_int' INT
+
+echo "[launch_pilot] Launching: ${LAUNCH_CMD[*]}"
+( trap '' USR1; exec "${LAUNCH_CMD[@]}" ) &
 CHILD_PID=$!
+set +e
 wait "${CHILD_PID}"
+EXIT_CODE=$?
+if kill -0 "${CHILD_PID}" 2>/dev/null; then
+    GRACE_START="${SECONDS}"
+    ESCALATED=0
+    while kill -0 "${CHILD_PID}" 2>/dev/null; do
+        if [[ "${PREEMPT_REQUESTED}" -eq 1 ]]; then
+            if [[ "${SIGNALED_WORKERS}" -eq 0 ]]; then
+                signal_workers_usr1
+            fi
+            ELAPSED=$((SECONDS - GRACE_START))
+            if [[ "${ESCALATED}" -eq 0 && "${ELAPSED}" -ge "${PREEMPT_GRACE_SECONDS}" ]]; then
+                echo "[launch_pilot] Preemption grace period (${PREEMPT_GRACE_SECONDS}s) expired; sending TERM to torchrun (pid=${CHILD_PID})..." >&2
+                kill -TERM "${CHILD_PID}" 2>/dev/null || true
+                ESCALATED=1
+            fi
+            sleep 0.2
+        else
+            wait "${CHILD_PID}"
+            EXIT_CODE=$?
+        fi
+    done
+    wait "${CHILD_PID}"
+    EXIT_CODE=$?
+elif [[ "${PREEMPT_REQUESTED}" -eq 1 ]]; then
+    wait "${CHILD_PID}"
+    EXIT_CODE=$?
+fi
+set -e
+
+if [[ "${PREEMPT_REQUESTED}" -eq 1 && -f "${LOOPED_TF_PREEMPT_DONE_FILE}" ]]; then
+    if [[ "${EXIT_CODE}" -ne 0 ]]; then
+        echo "[launch_pilot] Clean preemption checkpoint confirmed (torchrun rc=${EXIT_CODE}); exiting 0." >&2
+    fi
+    EXIT_CODE=0
+fi
+exit "${EXIT_CODE}"

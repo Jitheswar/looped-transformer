@@ -10,13 +10,13 @@
 - **Optimizer / Distributed / Loss**: Hybrid Muon + AdamW (`fused=True`), FSDP1 `FULL_SHARD`, Triton chunked `lm_head` + CE (`ignore_index=-100`).
 - **Target Hardware**: `3× NVIDIA A100-80GB` (240 GB VRAM).
 - **Runtime**: Python `>=3.10`, PyTorch `>=2.5.0` (required for native SDPA `enable_gqa`).
-- **Test Baseline**: `.venv/bin/pytest -q` 100% green (`128+` tests, `0` `torch.compile` graph breaks or recompile warnings).
+- **Test Baseline**: `.venv/bin/pytest -q` 100% green (`171` core + `78` Pass-1 audit = `249` pre-Pass-2 baseline, plus Pass-2 audit suites; `0` `torch.compile` graph breaks or recompile warnings).
 
 ## Phase 5 — HPC Pilot Canary (`configs/pilot_150m.yaml`) `[NEXT — JAN 27]`
 
 **Tasks**
 - [ ] Pack `data/pilot_mix_shards/` as uncompressed `.tar` (rebuild first with token-deficit mixing & content-hash train/val split if replacing legacy shards), verify `sha256sum` on cluster, clone repo, install `.venv`, pass `./scripts/launch_hpc.sh pilot --dry-run`.
-- [ ] Pretrain 5,053 steps (2.98B tokens, ~13.9h @ 35% MFU): `./scripts/launch_hpc.sh pilot`.
+- [ ] Pretrain 5,053 steps (2.98B tokens, ~13.4h @ 35% MFU): `./scripts/launch_hpc.sh pilot`.
 - [ ] Pilot SFT on `configs/sft_general.yaml`: `./scripts/launch_hpc.sh sft checkpoints/pilot_150m/model.safetensors`.
 - [ ] Adaptive-depth sanity check: `scripts/serve.py --checkpoint <sft_ckpt> --show-depth` — confirm exit depth `r_t` increases on math/code vs. simple prose.
 - [ ] Unconditional preemption & resume drill on cluster: send `SIGUSR1`/`SIGTERM` mid-run, confirm launcher exits `0` after clean checkpoint save, then restart with `--resume auto` and verify seamless continuation.
@@ -29,8 +29,8 @@
 ## Phase 6 — 1.1B Pretraining & Mid-Training (`configs/prod_1b.yaml`)
 
 **Compute Budget & Config Reconciliation**
-- Current `configs/prod_1b.yaml` points at `data/pilot_mix_shards` (`2.98B` train tokens) with `total_steps: 2527` (`1,179,648` tok/step @ 3 GPUs) → **`~141.4h` (`~5.9 days`)** on `3× A100-80GB` at 35% MFU.
-- Scaling to **`15B–30B` tokens** requires **`12,716–25,431` steps** and **`~712–1,424h` (`~30–59 days`)** on `3× A100-80GB` at 35% MFU. Reconcile the target token budget against actual cluster allocation before launching Stage 1 (update `total_steps`, `warmup_steps`, `data_dir`, and compute/hardware plan accordingly).
+- Current `configs/prod_1b.yaml` points at `data/pilot_mix_shards` (`2.98B` train tokens) with `total_steps: 2527` (`1,179,648` tok/step @ 3 GPUs) → **`~132.9h` (`~5.5 days`)** on `3× A100-80GB` at 35% MFU.
+- Scaling to **`15B–30B` tokens** requires **`12,716–25,431` steps** and **`~669–1,337h` (`~28–56 days`)** on `3× A100-80GB` at 35% MFU. Reconcile the target token budget against actual cluster allocation before launching Stage 1 (update `total_steps`, `warmup_steps`, `data_dir`, and compute/hardware plan accordingly).
 
 **Staged Dataset Strategy (Stages 1–2)**
 1. **Stage 1 — Base Pretraining (85–90% of `prod_1b` token budget):**
@@ -51,7 +51,7 @@
 
 **Tasks**
 - [ ] Implement the opt-in **Delayed Mixed Depth** schedule above (`config.py`, `sampling.py`, `scripts/train.py`, `configs/prod_1b.yaml`), including checkpoint metadata and the boundary contract.
-- [ ] Reconcile `configs/prod_1b.yaml` token target & allocation: either confirm a smaller budget (e.g. `3B–6B` tokens) or update `data_dir`, `total_steps` (`12,716` for 15B / `25,431` for 30B), `warmup_steps`, and multi-job wall-time plan (`~30–59 days` on `3× A100-80GB`, or add nodes/GPUs).
+- [ ] Reconcile `configs/prod_1b.yaml` token target & allocation: either confirm a smaller budget (e.g. `3B–6B` tokens) or update `data_dir`, `total_steps` (`12,716` for 15B / `25,431` for 30B), `warmup_steps`, and multi-job wall-time plan (`~28–56 days` on `3× A100-80GB`, or add nodes/GPUs).
 - [ ] Expand decontamination (`src/looped_tf/decontaminate.py`, `configs/data_pilot_mix.yaml`): extend `SUPPORTED_BENCHMARKS` beyond `arc_challenge`, `hellaswag`, `gsm8k` to include **`MATH`** (and any additional Phase 7 eval sets, e.g., HumanEval/MBPP/MMLU), handle short items (`< 13` words), and invalidate/rebuild cached indexes whenever the benchmark list changes.
 - [ ] Add WSD LR schedule (`lr_schedule: "wsd"`: linear warmup → constant stable LR → configurable decay) in `src/looped_tf/config.py` and `scripts/train.py` (enables pause/eval/budget extension or MoE upcycling).
 - [ ] Optimizer scaling (`src/looped_tf/optim.py`): keep verified **RMS-matching LR scale `0.5 · √max(rows, cols)`** with decoupled weight decay (already implemented and validated in `docs/OPTIMIZATION_LOG.md` Iter 5: `val_ppl_r32` `392.90 → 376.68`; do **not** revert to Moonlight's `0.2 · √max(A, B)` or raise to `1.0` which overshot `+16.47` PPL).

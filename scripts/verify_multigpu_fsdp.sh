@@ -11,7 +11,34 @@ if ! command -v nvidia-smi >/dev/null 2>&1; then
     exit 0
 fi
 
-GPU_COUNT="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | sed '/^[[:space:]]*$/d' | wc -l || echo 0)"
+if GPU_LINES="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null)"; then
+    GPU_COUNT="$(printf '%s\n' "${GPU_LINES}" | sed '/^[[:space:]]*$/d' | wc -l | tr -d '[:space:]')"
+else
+    GPU_COUNT=0
+fi
+if [[ -z "${GPU_COUNT}" ]]; then
+    GPU_COUNT=0
+fi
+
+# Respect CUDA_VISIBLE_DEVICES when set (nvidia-smi ignores it and lists all physical GPUs).
+if [[ "${GPU_COUNT}" -gt 0 && -n "${CUDA_VISIBLE_DEVICES+x}" ]]; then
+    CVD_TRIMMED="$(printf '%s' "${CUDA_VISIBLE_DEVICES}" | tr -d '[:space:]')"
+    if [[ -z "${CVD_TRIMMED}" || "${CVD_TRIMMED}" == "-1" || "${CVD_TRIMMED}" == "NoDevFiles" ]]; then
+        GPU_COUNT=0
+    else
+        VISIBLE_COUNT=0
+        IFS=',' read -r -a _cvd_entries <<< "${CVD_TRIMMED}"
+        for _dev in "${_cvd_entries[@]}"; do
+            if [[ -n "${_dev}" && "${_dev}" != "-1" && "${_dev}" != "NoDevFiles" ]]; then
+                VISIBLE_COUNT=$((VISIBLE_COUNT + 1))
+            fi
+        done
+        if [[ "${VISIBLE_COUNT}" -lt "${GPU_COUNT}" ]]; then
+            GPU_COUNT="${VISIBLE_COUNT}"
+        fi
+    fi
+fi
+
 if [[ "${GPU_COUNT}" -lt 2 ]]; then
     echo "[SKIP] Detected ${GPU_COUNT} GPU(s); >= 2 GPUs required for multi-GPU FSDP FULL_SHARD verification."
     exit 0
@@ -23,6 +50,15 @@ if [[ -x "${PROJECT_ROOT}/.venv/bin/torchrun" ]]; then
 else
     TORCHRUN="$(command -v torchrun)"
     PYTHON_BIN="$(command -v python3)"
+fi
+
+TORCH_GPU_COUNT="$("${PYTHON_BIN}" -c "import torch; print(torch.cuda.device_count())" 2>/dev/null || echo 0)"
+if [[ "${TORCH_GPU_COUNT}" =~ ^[0-9]+$ && "${TORCH_GPU_COUNT}" -lt "${GPU_COUNT}" ]]; then
+    GPU_COUNT="${TORCH_GPU_COUNT}"
+fi
+if [[ "${GPU_COUNT}" -lt 2 ]]; then
+    echo "[SKIP] Detected ${GPU_COUNT} GPU(s); >= 2 GPUs required for multi-GPU FSDP FULL_SHARD verification."
+    exit 0
 fi
 
 echo "[verify_multigpu_fsdp] Detected ${GPU_COUNT} GPUs. Running 2-GPU FSDP + DCP (AdamW & Muon) pytest..."

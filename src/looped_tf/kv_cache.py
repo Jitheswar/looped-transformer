@@ -15,20 +15,31 @@ def _normalize_positions(
     batch_size: int,
     q_len: int,
     device: torch.device,
+    max_seq_len: int | None = None,
 ) -> tuple[Tensor, bool]:
     """Return `(pos_2d_or_1d, is_ragged)` where `is_ragged` means per-slot `[B, T]` positions."""
     if position_ids is None:
+        if max_seq_len is not None and q_len > max_seq_len:
+            raise ValueError(f"q_len ({q_len}) exceeds max_seq_len ({max_seq_len})")
         return torch.arange(q_len, device=device, dtype=torch.long), False
     pos = position_ids.to(device=device, dtype=torch.long)
     if pos.ndim == 1:
         if pos.shape[0] != q_len:
             raise ValueError(f"1D position_ids length {pos.shape[0]} != q_len {q_len}")
+        if pos.numel() > 0 and bool((pos < 0).any().item()):
+            raise ValueError("position_ids must be non-negative")
+        if max_seq_len is not None and pos.numel() > 0 and bool((pos >= max_seq_len).any().item()):
+            raise ValueError(f"position_ids out of bounds for max_seq_len={max_seq_len}")
         return pos, False
     if pos.ndim == 2:
         if pos.shape != (batch_size, q_len):
             raise ValueError(
                 f"2D position_ids shape {tuple(pos.shape)} != ({batch_size}, {q_len})"
             )
+        if pos.numel() > 0 and bool((pos < 0).any().item()):
+            raise ValueError("position_ids must be non-negative")
+        if max_seq_len is not None and pos.numel() > 0 and bool((pos >= max_seq_len).any().item()):
+            raise ValueError(f"position_ids out of bounds for max_seq_len={max_seq_len}")
         return pos, True
     raise ValueError(f"position_ids must be 1D or 2D, got shape {tuple(pos.shape)}")
 
@@ -48,6 +59,10 @@ def _resolve_slots(
         raise ValueError(
             f"slot_indices must be 1D of length {batch_size}, got {tuple(slots.shape)}"
         )
+    if slots.numel() > 0 and (
+        bool((slots < 0).any().item()) or bool((slots >= max_batch_size).any().item())
+    ):
+        raise ValueError(f"slot_indices must be in [0, {max_batch_size})")
     return slots
 
 
@@ -70,7 +85,7 @@ def _build_main_causal_mask(
     q_len = q_pos.shape[0]
     if q_len == 1 and int(q_pos[0].item()) == k_len - 1:
         return None
-    if q_len > 1 and int(q_pos[0].item()) == 0 and int(q_pos[-1].item()) == k_len - 1:
+    if q_len > 1 and q_len == k_len and torch.equal(q_pos, k_idx):
         return None
     return (k_idx.view(1, 1, 1, k_len) <= q_pos.view(1, 1, q_len, 1))
 
@@ -112,7 +127,7 @@ class BaseLoopedKVCache(ABC):
         k: Tensor,
         v: Tensor,
         position_ids: Tensor | None = None,
-        step_idx: int = 0,
+        step_idx: int | Tensor = 0,
         is_core: bool = False,
         slot_indices: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor | None]:
@@ -122,6 +137,8 @@ class BaseLoopedKVCache(ABC):
         self,
         slot_indices: Tensor | None = None,
         position_ids: Tensor | None = None,
+        layers: str = "all",
+        scratch_indices: Tensor | None = None,
     ) -> None:
         """Commit in-flight scratch KV states to the main cache on token exit."""
 
@@ -149,6 +166,8 @@ class RecycledFinalStateCache(BaseLoopedKVCache):
         self.max_seq_len = config.max_seq_len if max_seq_len is None else max_seq_len
         self.n_kv_heads = config.n_kv_heads
         self.head_dim = config.head_dim
+        self.prelude_layers = config.prelude_layers
+        self.core_layers = config.core_layers
         self.device = torch.device(device)
         self.dtype = dtype
 
@@ -221,11 +240,20 @@ class RecycledFinalStateCache(BaseLoopedKVCache):
         k: Tensor,
         v: Tensor,
         position_ids: Tensor | None = None,
-        step_idx: int = 0,
+        step_idx: int | Tensor = 0,
         is_core: bool = False,
         slot_indices: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor | None]:
-        del step_idx, is_core  # Always overwrites the layer slot in place.
+        del step_idx  # Always overwrites the layer slot in place.
+        if layer_idx < 0 or layer_idx >= self.num_cached_layers:
+            raise ValueError(
+                f"layer_idx {layer_idx} out of bounds for {self.num_cached_layers} physical layers"
+            )
+        if is_core and not (self.prelude_layers <= layer_idx < self.prelude_layers + self.core_layers):
+            raise ValueError(
+                f"Core layer_idx {layer_idx} must be in [{self.prelude_layers}, "
+                f"{self.prelude_layers + self.core_layers})"
+            )
         bsz, _, q_len, _ = k.shape
 
         hint = self._hint
@@ -247,7 +275,7 @@ class RecycledFinalStateCache(BaseLoopedKVCache):
             else:
                 if position_ids is None:
                     pos_i = 0
-                elif position_ids.numel() == 1:
+                elif position_ids.ndim in (1, 2) and position_ids.numel() == 1:
                     pos_i = int(position_ids.item())
                 else:
                     raise ValueError(
@@ -261,6 +289,14 @@ class RecycledFinalStateCache(BaseLoopedKVCache):
                     raise ValueError(
                         f"slot_indices must be 1D of length 1, got {tuple(slot_indices.shape)}"
                     )
+            if pos_i < 0 or pos_i >= self.max_seq_len:
+                raise ValueError(
+                    f"position_ids {pos_i} out of bounds for max_seq_len={self.max_seq_len}"
+                )
+            if slot_i < 0 or slot_i >= self.max_batch_size:
+                raise ValueError(
+                    f"slot_indices {slot_i} out of bounds for max_batch_size={self.max_batch_size}"
+                )
             end_pos = pos_i + 1
             self.k_cache[layer_idx, slot_i, :, pos_i, :] = k[0, :, 0, :]
             self.v_cache[layer_idx, slot_i, :, pos_i, :] = v[0, :, 0, :]
@@ -268,7 +304,9 @@ class RecycledFinalStateCache(BaseLoopedKVCache):
             v_view = self.v_cache[layer_idx, slot_i : slot_i + 1, :, :end_pos, :]
             return k_view, v_view, None
 
-        pos, is_ragged = _normalize_positions(position_ids, bsz, q_len, k.device)
+        pos, is_ragged = _normalize_positions(
+            position_ids, bsz, q_len, k.device, max_seq_len=self.max_seq_len
+        )
         slots = _resolve_slots(slot_indices, bsz, self.max_batch_size, k.device)
 
         if is_ragged:
@@ -369,6 +407,8 @@ class CopyOnExitCache(BaseLoopedKVCache):
         self.n_kv_heads = config.n_kv_heads
         self.head_dim = config.head_dim
         self.prelude_layers = config.prelude_layers
+        self.core_layers = config.core_layers
+        self.coda_layers = config.coda_layers
         self.num_scratch_layers = config.core_layers + config.coda_layers
         self.device = torch.device(device)
         self.dtype = dtype
@@ -389,7 +429,15 @@ class CopyOnExitCache(BaseLoopedKVCache):
         self._last_scratch_len = torch.zeros(
             (self.num_scratch_layers, batch_size), device=self.device, dtype=torch.long
         )
+        self._scratch_pending = torch.zeros(
+            (self.num_scratch_layers, batch_size, self.max_scratch_len),
+            device=self.device,
+            dtype=torch.bool,
+        )
         self._scratch_dirty = torch.zeros((batch_size,), device=self.device, dtype=torch.bool)
+        self._layer_last_update_was_full = torch.zeros(
+            (self.num_scratch_layers,), device=self.device, dtype=torch.bool
+        )
         self._last_scratch_was_full = False
         self._arange = torch.arange(self.max_seq_len, device=self.device, dtype=torch.long)
 
@@ -422,7 +470,9 @@ class CopyOnExitCache(BaseLoopedKVCache):
         self.k_scratch.zero_()
         self.v_scratch.zero_()
         self._last_scratch_len.zero_()
+        self._scratch_pending.zero_()
         self._scratch_dirty.zero_()
+        self._layer_last_update_was_full.zero_()
         self._last_scratch_was_full = False
 
     def update(
@@ -431,13 +481,39 @@ class CopyOnExitCache(BaseLoopedKVCache):
         k: Tensor,
         v: Tensor,
         position_ids: Tensor | None = None,
-        step_idx: int = 0,
+        step_idx: int | Tensor = 0,
         is_core: bool = False,
         slot_indices: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor | None]:
-        del step_idx, is_core
+        del step_idx
+        if layer_idx < 0 or layer_idx >= self.num_cached_layers:
+            raise ValueError(
+                f"layer_idx {layer_idx} out of bounds for {self.num_cached_layers} physical layers"
+            )
+        if is_core and not (self.prelude_layers <= layer_idx < self.prelude_layers + self.core_layers):
+            raise ValueError(
+                f"Core layer_idx {layer_idx} must be in [{self.prelude_layers}, "
+                f"{self.prelude_layers + self.core_layers})"
+            )
         bsz, _, q_len, _ = k.shape
-        pos, is_ragged = _normalize_positions(position_ids, bsz, q_len, k.device)
+        pos, is_ragged = _normalize_positions(
+            position_ids, bsz, q_len, k.device, max_seq_len=self.max_seq_len
+        )
+        if q_len > 1:
+            if is_ragged:
+                if not bool((pos[:, 1:] == pos[:, :-1] + 1).all().item()):
+                    pos_sorted, _ = pos.sort(dim=-1)
+                    if bool((pos_sorted[:, 1:] == pos_sorted[:, :-1]).any().item()):
+                        raise ValueError(
+                            "CopyOnExitCache.update does not allow duplicate position_ids within a row"
+                        )
+            else:
+                if not bool((pos[1:] == pos[:-1] + 1).all().item()):
+                    pos_sorted, _ = pos.sort()
+                    if bool((pos_sorted[1:] == pos_sorted[:-1]).any().item()):
+                        raise ValueError(
+                            "CopyOnExitCache.update does not allow duplicate position_ids within a row"
+                        )
         slots = _resolve_slots(slot_indices, bsz, self.max_batch_size, k.device)
 
         # Prelude writes directly to main cache (runs once before the loop).
@@ -484,13 +560,21 @@ class CopyOnExitCache(BaseLoopedKVCache):
             self.k_scratch[s_idx, :, :, :q_len, :] = k
             self.v_scratch[s_idx, :, :, :q_len, :] = v
             self._last_scratch_len[s_idx] = q_len
-            self._scratch_dirty.fill_(True)
-            self._last_scratch_was_full = True
+            self._scratch_pending[s_idx].zero_()
+            if q_len > 0:
+                self._scratch_pending[s_idx, :, :q_len] = True
+            self._scratch_dirty.fill_(q_len > 0)
+            self._layer_last_update_was_full[s_idx] = q_len > 0
+            self._last_scratch_was_full = bool(self._layer_last_update_was_full.all().item())
         else:
             self.k_scratch[s_idx, slots, :, :q_len, :] = k
             self.v_scratch[s_idx, slots, :, :q_len, :] = v
             self._last_scratch_len[s_idx, slots] = q_len
-            self._scratch_dirty[slots] = True
+            self._scratch_pending[s_idx, slots] = False
+            if q_len > 0:
+                self._scratch_pending[s_idx, slots, :q_len] = True
+            self._scratch_dirty[slots] = (self._last_scratch_len[:, slots] > 0).any(dim=0)
+            self._layer_last_update_was_full[s_idx] = False
             self._last_scratch_was_full = False
 
         if is_ragged:
@@ -499,9 +583,7 @@ class CopyOnExitCache(BaseLoopedKVCache):
             if prefix_len == 0:
                 if q_len == 1:
                     return k, v, None
-                scratch_mask = torch.tril(
-                    torch.ones((1, 1, q_len, q_len), device=k.device, dtype=torch.bool)
-                )
+                scratch_mask = pos.unsqueeze(1).unsqueeze(2) <= pos.unsqueeze(1).unsqueeze(3)
                 return k, v, scratch_mask
 
             k_pre = self.k_cache[layer_idx, slots, :, :prefix_len, :]
@@ -510,65 +592,110 @@ class CopyOnExitCache(BaseLoopedKVCache):
             v_all = torch.cat([v_pre, v], dim=2)
 
             p_idx = self._get_arange(prefix_len, k.device)
-            q_idx = self._get_arange(q_len, k.device)
-            scr_mask = (q_idx.view(1, 1, 1, q_len) <= q_idx.view(1, 1, q_len, 1)).expand(
-                bsz, 1, q_len, q_len
-            )
             if q_len == 1:
+                scr_mask = torch.ones((bsz, 1, 1, 1), device=k.device, dtype=torch.bool)
                 pre_mask = p_idx.view(1, 1, 1, prefix_len) < pos.unsqueeze(1).unsqueeze(-1)
             elif bool((pos[:, 1:] == pos[:, :-1] + 1).all().item()):
                 # Contiguous ascending chunk [start_b, ..., start_b + q_len - 1]:
                 # attend to main cache strictly before start_b so scratch positions aren't doubled.
+                q_idx = self._get_arange(q_len, k.device)
+                scr_mask = (q_idx.view(1, 1, 1, q_len) <= q_idx.view(1, 1, q_len, 1)).expand(
+                    bsz, 1, q_len, q_len
+                )
                 pre_mask = (
                     p_idx.view(1, 1, 1, prefix_len) < pos[:, :1].unsqueeze(1).unsqueeze(-1)
                 ).expand(bsz, 1, q_len, prefix_len)
             else:
-                # Non-contiguous ragged positions: exclude main positions present in causal scratch.
-                pre_mask = p_idx.view(1, 1, 1, prefix_len) < pos.unsqueeze(1).unsqueeze(-1)
-                in_scr = torch.zeros((bsz, q_len, prefix_len), device=k.device, dtype=torch.bool)
-                valid_s = (pos >= 0) & (pos < prefix_len)
-                safe_pos = pos.clamp(0, prefix_len - 1)
-                for s in range(q_len):
-                    mask_s = valid_s[:, s]
-                    if mask_s.any():
-                        b_idx = torch.arange(bsz, device=k.device)[mask_s]
-                        in_scr[b_idx, s:, safe_pos[mask_s, s]] = True
-                pre_mask = pre_mask & ~in_scr.unsqueeze(1)
+                # Non-contiguous or non-monotonic ragged positions: position-based causality.
+                scr_mask = pos.unsqueeze(1).unsqueeze(2) <= pos.unsqueeze(1).unsqueeze(3)
+                in_scr = torch.zeros((bsz, prefix_len), device=k.device, dtype=torch.bool)
+                valid_s = pos < prefix_len
+                if valid_s.any():
+                    b_idx = (
+                        torch.arange(bsz, device=k.device)
+                        .unsqueeze(1)
+                        .expand(bsz, q_len)[valid_s]
+                    )
+                    in_scr[b_idx, pos[valid_s]] = True
+                pre_mask = (
+                    p_idx.view(1, 1, 1, prefix_len) < pos.unsqueeze(1).unsqueeze(-1)
+                ) & ~in_scr.view(bsz, 1, 1, prefix_len)
             return k_all, v_all, torch.cat([pre_mask, scr_mask], dim=-1)
 
         # Uniform positions.
-        prefix_len = int(pos[0].item())
-        if prefix_len == 0:
-            # Prefill starting at position 0: SDPA can use is_causal=True when q_len > 1.
-            return k, v, None
+        is_contig_asc = q_len == 1 or bool((pos[1:] == pos[:-1] + 1).all().item())
+        if is_contig_asc:
+            prefix_len = int(pos[0].item())
+            if prefix_len == 0:
+                # Prefill starting at position 0: SDPA can use is_causal=True when q_len > 1.
+                return k, v, None
 
+            k_pre = self.k_cache[layer_idx, slots, :, :prefix_len, :]
+            v_pre = self.v_cache[layer_idx, slots, :, :prefix_len, :]
+            k_all = torch.cat([k_pre, k], dim=2)
+            v_all = torch.cat([v_pre, v], dim=2)
+
+            if q_len == 1:
+                return k_all, v_all, None
+
+            pre_mask = torch.ones((1, 1, q_len, prefix_len), device=k.device, dtype=torch.bool)
+            scr_mask = torch.tril(
+                torch.ones((1, 1, q_len, q_len), device=k.device, dtype=torch.bool)
+            )
+            return k_all, v_all, torch.cat([pre_mask, scr_mask], dim=-1)
+
+        # Non-contiguous or non-monotonic uniform 1D positions: position-based causality.
+        prefix_len = int(pos.max().item())
+        scr_mask = pos.view(1, 1, 1, q_len) <= pos.view(1, 1, q_len, 1)
+        if prefix_len == 0:
+            return k, v, scr_mask
         k_pre = self.k_cache[layer_idx, slots, :, :prefix_len, :]
         v_pre = self.v_cache[layer_idx, slots, :, :prefix_len, :]
         k_all = torch.cat([k_pre, k], dim=2)
         v_all = torch.cat([v_pre, v], dim=2)
-
-        if q_len == 1:
-            return k_all, v_all, None
-
-        pre_mask = torch.ones((1, 1, q_len, prefix_len), device=k.device, dtype=torch.bool)
-        scr_mask = torch.tril(
-            torch.ones((1, 1, q_len, q_len), device=k.device, dtype=torch.bool)
-        )
+        p_idx = self._get_arange(prefix_len, k.device)
+        in_scr = torch.zeros((prefix_len,), device=k.device, dtype=torch.bool)
+        valid_s = pos < prefix_len
+        if valid_s.any():
+            in_scr[pos[valid_s]] = True
+        pre_mask = (
+            p_idx.view(1, 1, 1, prefix_len) < pos.view(1, 1, q_len, 1)
+        ) & ~in_scr.view(1, 1, 1, prefix_len)
         return k_all, v_all, torch.cat([pre_mask, scr_mask], dim=-1)
 
     def commit_exit(
         self,
         slot_indices: Tensor | None = None,
         position_ids: Tensor | None = None,
+        layers: str = "all",
+        scratch_indices: Tensor | None = None,
     ) -> None:
-        """Atomically copy finalized Core & Coda scratch (K, V) into the main cache."""
+        """Atomically copy finalized Core and/or Coda scratch (K, V) into the main cache."""
+        if layers == "all":
+            start_s, end_s = 0, self.num_scratch_layers
+        elif layers == "core":
+            start_s, end_s = 0, self.core_layers
+        elif layers == "coda":
+            start_s, end_s = self.core_layers, self.num_scratch_layers
+        else:
+            raise ValueError(f"layers must be 'all', 'core', or 'coda', got {layers!r}")
+
         if position_ids is None:
             raise ValueError("CopyOnExitCache.commit_exit requires position_ids")
         pos = position_ids.to(device=self.device, dtype=torch.long)
+        if pos.numel() > 0 and bool((pos < 0).any().item()):
+            raise ValueError("position_ids must be non-negative")
+        if pos.numel() > 0 and bool((pos >= self.max_seq_len).any().item()):
+            raise ValueError(f"position_ids out of bounds for max_seq_len={self.max_seq_len}")
+        group_is_full = start_s == end_s or (
+            bool(self._layer_last_update_was_full[start_s:end_s].all().item())
+            and bool((self._last_scratch_len[start_s:end_s] > 0).all().item())
+            and bool(self._scratch_pending[start_s:end_s].any(dim=-1).all().item())
+        )
         if pos.ndim == 1:
             q_len = pos.shape[0]
             if slot_indices is None:
-                if not self._last_scratch_was_full or not bool(self._scratch_dirty.all().item()):
+                if not group_is_full:
                     raise ValueError(
                         "CopyOnExitCache.commit_exit requires explicit slot_indices when "
                         "not all cache slots were written by the latest scratch update"
@@ -580,15 +707,16 @@ class CopyOnExitCache(BaseLoopedKVCache):
                     raise ValueError(
                         f"slot_indices must be 1D, got shape {tuple(slots.shape)}"
                     )
+                if slots.numel() > 0 and (
+                    bool((slots < 0).any().item())
+                    or bool((slots >= self.max_batch_size).any().item())
+                ):
+                    raise ValueError(f"slot_indices must be in [0, {self.max_batch_size})")
             bsz = slots.shape[0]
             pos_2d = pos.unsqueeze(0).expand(bsz, q_len)
         elif pos.ndim == 2:
             bsz, q_len = pos.shape
-            if slot_indices is None and (
-                not self._last_scratch_was_full
-                or bsz != self.max_batch_size
-                or not bool(self._scratch_dirty.all().item())
-            ):
+            if slot_indices is None and (not group_is_full or bsz != self.max_batch_size):
                 raise ValueError(
                     "CopyOnExitCache.commit_exit requires explicit slot_indices when "
                     "not all cache slots were written by the latest scratch update"
@@ -598,23 +726,84 @@ class CopyOnExitCache(BaseLoopedKVCache):
         else:
             raise ValueError(f"position_ids must be 1D or 2D, got shape {tuple(pos.shape)}")
 
-        if self.num_scratch_layers > 0 and bsz > 0:
-            min_written = int(self._last_scratch_len[:, slots].min().item())
-            if min_written < q_len:
+        scr_idx: Tensor | None = None
+        if scratch_indices is not None:
+            scr_idx = scratch_indices.to(device=self.device, dtype=torch.long)
+            if scr_idx.ndim != 1 or scr_idx.shape[0] != q_len:
                 raise ValueError(
-                    f"CopyOnExitCache.commit_exit requested q_len={q_len} but slot scratch "
-                    f"only holds {min_written} token(s)"
+                    f"scratch_indices must be 1D of length {q_len}, got {tuple(scr_idx.shape)}"
+                )
+            if scr_idx.numel() > 0 and bool((scr_idx < 0).any().item()):
+                raise ValueError("scratch_indices must be non-negative")
+            if scr_idx.numel() > 1 and int(torch.unique(scr_idx).numel()) != int(scr_idx.numel()):
+                raise ValueError("scratch_indices must not contain duplicates")
+
+        if start_s < end_s and bsz > 0 and q_len > 0:
+            min_written = int(self._last_scratch_len[start_s:end_s, slots].min().item())
+            if scr_idx is None:
+                if min_written < q_len:
+                    raise ValueError(
+                        f"CopyOnExitCache.commit_exit requested q_len={q_len} but slot scratch "
+                        f"only holds {min_written} token(s)"
+                    )
+                pending_req = self._scratch_pending[start_s:end_s, slots, :q_len]
+            else:
+                max_scr = int(scr_idx.max().item())
+                if max_scr >= min_written:
+                    raise ValueError(
+                        f"CopyOnExitCache.commit_exit scratch_indices max {max_scr} >= "
+                        f"slot scratch length {min_written}"
+                    )
+                pending_req = self._scratch_pending[start_s:end_s, slots][:, :, scr_idx]
+            if not bool(pending_req.all().item()):
+                raise ValueError(
+                    "CopyOnExitCache.commit_exit requested scratch token(s) that are not pending "
+                    "(already committed or never written)"
                 )
 
-        row_idx = slots.unsqueeze(1).expand(bsz, q_len)
-        for s_idx in range(self.num_scratch_layers):
-            main_idx = self.prelude_layers + s_idx
-            k_src = self.k_scratch[s_idx, slots, :, :q_len, :].permute(0, 2, 1, 3)
-            v_src = self.v_scratch[s_idx, slots, :, :q_len, :].permute(0, 2, 1, 3)
-            self.k_cache[main_idx].permute(0, 2, 1, 3)[row_idx, pos_2d] = k_src
-            self.v_cache[main_idx].permute(0, 2, 1, 3)[row_idx, pos_2d] = v_src
-        self._scratch_dirty[slots] = False
-        self._last_scratch_was_full = False
+            row_idx = slots.unsqueeze(1).expand(bsz, q_len)
+            for s_idx in range(start_s, end_s):
+                main_idx = self.prelude_layers + s_idx
+                if scr_idx is None:
+                    k_src = self.k_scratch[s_idx, slots, :, :q_len, :].permute(0, 2, 1, 3)
+                    v_src = self.v_scratch[s_idx, slots, :, :q_len, :].permute(0, 2, 1, 3)
+                else:
+                    k_src = self.k_scratch[s_idx, slots][:, :, scr_idx, :].permute(0, 2, 1, 3)
+                    v_src = self.v_scratch[s_idx, slots][:, :, scr_idx, :].permute(0, 2, 1, 3)
+                self.k_cache[main_idx].permute(0, 2, 1, 3)[row_idx, pos_2d] = k_src
+                self.v_cache[main_idx].permute(0, 2, 1, 3)[row_idx, pos_2d] = v_src
+
+            if scr_idx is None:
+                self._scratch_pending[start_s:end_s, slots, :q_len] = False
+            else:
+                slot_col = slots.unsqueeze(1)
+                scr_row = scr_idx.unsqueeze(0)
+                for s_idx in range(start_s, end_s):
+                    self._scratch_pending[s_idx, slot_col, scr_row] = False
+            still_pending = self._scratch_pending[start_s:end_s, slots, :].any(dim=-1)
+            sub_len = self._last_scratch_len[start_s:end_s, slots]
+            self._last_scratch_len[start_s:end_s, slots] = torch.where(
+                still_pending, sub_len, torch.zeros_like(sub_len)
+            )
+            layer_pending = self._scratch_pending[start_s:end_s]
+            uniform_pending = (layer_pending == layer_pending[:, :1, :]).all(dim=(1, 2))
+            any_pending_all_slots = layer_pending.any(dim=-1).all(dim=1)
+            self._layer_last_update_was_full[start_s:end_s] &= (
+                (self._last_scratch_len[start_s:end_s] > 0).all(dim=1)
+                & any_pending_all_slots
+                & uniform_pending
+            )
+
+        if bsz > 0:
+            if self.num_scratch_layers > 0:
+                self._scratch_dirty[slots] = (self._last_scratch_len[:, slots] > 0).any(dim=0)
+            else:
+                self._scratch_dirty[slots] = False
+        self._last_scratch_was_full = (
+            bool(self._layer_last_update_was_full.all().item())
+            if self.num_scratch_layers > 0
+            else False
+        )
 
 
 class ExactDepthCache(BaseLoopedKVCache):
@@ -669,14 +858,36 @@ class ExactDepthCache(BaseLoopedKVCache):
         self.k_cache.zero_()
         self.v_cache.zero_()
 
-    def _slot_idx(self, layer_idx: int, step_idx: int, is_core: bool) -> int:
+    def _slot_idx(self, layer_idx: int, step_idx: int | Tensor, is_core: bool) -> int:
+        total_phys = self.prelude_layers + self.core_layers + self.coda_layers
+        if layer_idx < 0 or layer_idx >= total_phys:
+            raise ValueError(
+                f"layer_idx {layer_idx} out of bounds for {total_phys} physical layers"
+            )
         if is_core:
-            if step_idx >= self.num_steps:
-                raise ValueError(f"step_idx {step_idx} >= num_steps {self.num_steps}")
+            if not (self.prelude_layers <= layer_idx < self.prelude_layers + self.core_layers):
+                raise ValueError(
+                    f"Core layer_idx {layer_idx} must be in [{self.prelude_layers}, "
+                    f"{self.prelude_layers + self.core_layers})"
+                )
+            if isinstance(step_idx, Tensor):
+                if step_idx.numel() != 1:
+                    raise ValueError(
+                        f"ExactDepthCache requires scalar step_idx, got shape {tuple(step_idx.shape)}"
+                    )
+                step_i = int(step_idx.item())
+            else:
+                step_i = int(step_idx)
+            if step_i < 0 or step_i >= self.num_steps:
+                raise ValueError(f"step_idx {step_i} must be in [0, {self.num_steps})")
             offset = layer_idx - self.prelude_layers
-            return self.prelude_layers + step_idx * self.core_layers + offset
+            return self.prelude_layers + step_i * self.core_layers + offset
         if layer_idx < self.prelude_layers:
             return layer_idx
+        if layer_idx < self.prelude_layers + self.core_layers:
+            raise ValueError(
+                f"Core layer_idx {layer_idx} requires is_core=True in ExactDepthCache"
+            )
         coda_offset = layer_idx - (self.prelude_layers + self.core_layers)
         return self.prelude_layers + self.num_steps * self.core_layers + coda_offset
 
@@ -686,12 +897,14 @@ class ExactDepthCache(BaseLoopedKVCache):
         k: Tensor,
         v: Tensor,
         position_ids: Tensor | None = None,
-        step_idx: int = 0,
+        step_idx: int | Tensor = 0,
         is_core: bool = False,
         slot_indices: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor | None]:
         bsz, _, q_len, _ = k.shape
-        pos, is_ragged = _normalize_positions(position_ids, bsz, q_len, k.device)
+        pos, is_ragged = _normalize_positions(
+            position_ids, bsz, q_len, k.device, max_seq_len=self.max_seq_len
+        )
         slots = _resolve_slots(slot_indices, bsz, self.max_batch_size, k.device)
         buf_idx = self._slot_idx(layer_idx, step_idx, is_core)
 

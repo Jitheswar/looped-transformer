@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,54 @@ VALID_STRATEGIES = frozenset({"single", "ddp", "fsdp"})
 VALID_DTYPES = frozenset({"float32", "bfloat16"})
 VALID_OPTIMIZERS = frozenset({"adamw", "muon"})
 VALID_HALTING_PROBES = frozenset({"coda", "logit_lens"})
+
+
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """YAML SafeLoader that rejects duplicate mapping keys."""
+
+
+def _construct_unique_mapping(
+    loader: _UniqueKeySafeLoader,
+    node: yaml.nodes.MappingNode,
+    deep: bool = False,
+) -> dict[Any, Any]:
+    loader.flatten_mapping(node)
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in mapping:
+            raise ValueError(
+                f"Duplicate YAML key {key!r} at line {key_node.start_mark.line + 1}"
+            )
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_UniqueKeySafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_unique_mapping,
+)
+
+
+def _require_int(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    return value
+
+
+def _require_bool(name: str, value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a bool, got {value!r}")
+    return value
+
+
+def _require_float(name: str, value: Any, *, allow_none: bool = False) -> float | None:
+    if value is None and allow_none:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        suffix = " or None" if allow_none else ""
+        raise ValueError(f"{name} must be a finite float{suffix}, got {value!r}")
+    return value
 
 
 @dataclass
@@ -62,6 +111,32 @@ class LoopedTransformerConfig:
     cdb_min_batch: int = 4
 
     def __post_init__(self) -> None:
+        for _iname in (
+            "vocab_size",
+            "d_model",
+            "n_heads",
+            "n_kv_heads",
+            "mlp_hidden_dim",
+            "prelude_layers",
+            "core_layers",
+            "coda_layers",
+            "max_seq_len",
+            "r_min",
+            "r_max",
+            "default_r",
+            "k_bptt",
+            "cdb_min_batch",
+        ):
+            _require_int(_iname, getattr(self, _iname))
+        for _bname in (
+            "tie_word_embeddings",
+            "use_step_embeddings",
+            "use_qk_norm",
+            "use_gated_attn",
+            "use_stateloop",
+            "use_mtp",
+        ):
+            _require_bool(_bname, getattr(self, _bname))
         if self.vocab_size <= 0:
             raise ValueError(f"vocab_size must be positive, got {self.vocab_size}")
         if self.d_model <= 0:
@@ -69,6 +144,10 @@ class LoopedTransformerConfig:
         if self.n_heads <= 0 or self.d_model % self.n_heads != 0:
             raise ValueError(
                 f"d_model ({self.d_model}) must be divisible by n_heads ({self.n_heads})"
+            )
+        if (self.d_model // self.n_heads) % 2 != 0:
+            raise ValueError(
+                f"head_dim ({self.d_model // self.n_heads}) must be even for RoPE"
             )
         if self.n_kv_heads <= 0 or self.n_heads % self.n_kv_heads != 0:
             raise ValueError(
@@ -81,6 +160,28 @@ class LoopedTransformerConfig:
                 "Layer counts must satisfy prelude>=0, core>=1, coda>=0; "
                 f"got ({self.prelude_layers}, {self.core_layers}, {self.coda_layers})"
             )
+        if self.max_seq_len < 1:
+            raise ValueError(f"max_seq_len must be >= 1, got {self.max_seq_len}")
+        for _fname in (
+            "rope_theta",
+            "rms_norm_eps",
+            "attn_dropout",
+            "stateloop_dim_ratio",
+            "mtp_loss_weight",
+            "init_state_scale",
+            "core_norm_post_init_scale",
+            "r_mean",
+            "r_sigma",
+            "aux_depth_loss_weight",
+            "halting_tau",
+        ):
+            _require_float(_fname, getattr(self, _fname))
+        if self.rope_theta <= 0.0:
+            raise ValueError(f"rope_theta must be > 0, got {self.rope_theta}")
+        if self.rms_norm_eps <= 0.0:
+            raise ValueError(f"rms_norm_eps must be > 0, got {self.rms_norm_eps}")
+        if not (0.0 <= self.attn_dropout < 1.0):
+            raise ValueError(f"attn_dropout must be in [0.0, 1.0), got {self.attn_dropout}")
         if self.r_min < 1:
             raise ValueError(f"r_min must be >= 1, got {self.r_min}")
         if self.r_max < self.r_min:
@@ -222,14 +323,68 @@ class TrainConfig:
     core_norm_post_lr_mult: float = 1.0
 
     def __post_init__(self) -> None:
+        for _iname in (
+            "batch_size",
+            "grad_accum",
+            "seq_len",
+            "warmup_steps",
+            "max_steps",
+            "seed",
+            "log_interval",
+            "eval_interval",
+            "eval_batches",
+            "checkpoint_interval",
+            "keep_last_n",
+            "muon_ns_steps",
+        ):
+            _require_int(_iname, getattr(self, _iname))
+        for _bname in ("use_sdpa", "compile_model", "activation_checkpointing"):
+            _require_bool(_bname, getattr(self, _bname))
         if self.batch_size < 1:
             raise ValueError(f"batch_size must be >= 1, got {self.batch_size}")
         if self.grad_accum < 1:
             raise ValueError(f"grad_accum must be >= 1, got {self.grad_accum}")
         if self.seq_len < 1:
             raise ValueError(f"seq_len must be >= 1, got {self.seq_len}")
+        for _fname in (
+            "lr",
+            "weight_decay",
+            "grad_clip",
+            "beta1",
+            "beta2",
+            "min_lr_ratio",
+            "muon_momentum",
+            "core_norm_post_lr_mult",
+        ):
+            _require_float(_fname, getattr(self, _fname))
+        for _fname in ("peak_tflops", "muon_lr", "muon_weight_decay"):
+            _require_float(_fname, getattr(self, _fname), allow_none=True)
         if self.lr <= 0:
             raise ValueError(f"lr must be > 0, got {self.lr}")
+        if self.weight_decay < 0.0:
+            raise ValueError(f"weight_decay must be >= 0, got {self.weight_decay}")
+        if self.warmup_steps < 0:
+            raise ValueError(f"warmup_steps must be >= 0, got {self.warmup_steps}")
+        if self.max_steps < 1:
+            raise ValueError(f"max_steps must be >= 1, got {self.max_steps}")
+        if self.grad_clip < 0.0:
+            raise ValueError(f"grad_clip must be >= 0, got {self.grad_clip}")
+        if not (0.0 <= self.beta1 < 1.0):
+            raise ValueError(f"beta1 must be in [0.0, 1.0), got {self.beta1}")
+        if not (0.0 <= self.beta2 < 1.0):
+            raise ValueError(f"beta2 must be in [0.0, 1.0), got {self.beta2}")
+        if self.eval_batches < 1:
+            raise ValueError(f"eval_batches must be >= 1, got {self.eval_batches}")
+        if (
+            not isinstance(self.eval_depths, (list, tuple))
+            or len(self.eval_depths) == 0
+            or any(isinstance(d, bool) or not isinstance(d, int) or d < 1 for d in self.eval_depths)
+        ):
+            raise ValueError(
+                f"eval_depths must be a non-empty list or tuple of positive integers, got {self.eval_depths!r}"
+            )
+        if self.peak_tflops is not None and self.peak_tflops <= 0.0:
+            raise ValueError(f"peak_tflops must be > 0, got {self.peak_tflops}")
         if self.dtype == "float16":
             raise ValueError(
                 "dtype 'float16' is not supported for training (no GradScaler / loss scaling is "
@@ -237,7 +392,7 @@ class TrainConfig:
             )
         if self.dtype not in VALID_DTYPES:
             raise ValueError(f"dtype must be one of {sorted(VALID_DTYPES)}, got {self.dtype!r}")
-        if isinstance(self.log_interval, bool) or not isinstance(self.log_interval, int) or self.log_interval < 1:
+        if self.log_interval < 1:
             raise ValueError(f"log_interval must be a positive integer, got {self.log_interval!r}")
         if self.distributed_strategy not in VALID_STRATEGIES:
             raise ValueError(
@@ -279,9 +434,10 @@ class TrainConfig:
 
     @micro_batch_size.setter
     def micro_batch_size(self, value: int) -> None:
-        if value < 1:
-            raise ValueError(f"micro_batch_size must be >= 1, got {value}")
-        self.batch_size = int(value)
+        val = _require_int("micro_batch_size", value)
+        if val < 1:
+            raise ValueError(f"micro_batch_size must be >= 1, got {value!r}")
+        self.batch_size = val
 
     @property
     def total_steps(self) -> int:
@@ -289,14 +445,31 @@ class TrainConfig:
 
     @total_steps.setter
     def total_steps(self, value: int) -> None:
-        self.max_steps = int(value)
+        val = _require_int("total_steps", value)
+        if val < 1:
+            raise ValueError(f"total_steps must be >= 1, got {value!r}")
+        self.max_steps = val
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> TrainConfig:
         mapped = dict(data)
-        if "micro_batch_size" in mapped and "batch_size" not in mapped:
+        if "micro_batch_size" in mapped and "batch_size" in mapped:
+            a, b = mapped["micro_batch_size"], mapped["batch_size"]
+            if not (type(a) is type(b) and a == b):
+                raise ValueError(
+                    f"Conflicting values for micro_batch_size ({a!r}) "
+                    f"and batch_size ({b!r})"
+                )
+        elif "micro_batch_size" in mapped:
             mapped["batch_size"] = mapped["micro_batch_size"]
-        if "total_steps" in mapped and "max_steps" not in mapped:
+        if "total_steps" in mapped and "max_steps" in mapped:
+            a, b = mapped["total_steps"], mapped["max_steps"]
+            if not (type(a) is type(b) and a == b):
+                raise ValueError(
+                    f"Conflicting values for total_steps ({a!r}) "
+                    f"and max_steps ({b!r})"
+                )
+        elif "total_steps" in mapped:
             mapped["max_steps"] = mapped["total_steps"]
         valid_names = {f.name for f in fields(cls)}
         filtered = {k: v for k, v in mapped.items() if k in valid_names}
@@ -310,7 +483,8 @@ def load_yaml_config(path: str | Path) -> tuple[LoopedTransformerConfig, TrainCo
     rejected (a typo such as `grad_acum` must not silently fall back to a default).
     """
     with Path(path).open("r", encoding="utf-8") as f:
-        raw = yaml.safe_load(f) or {}
+        loaded = yaml.load(f, Loader=_UniqueKeySafeLoader)
+    raw = {} if loaded is None else loaded
     if not isinstance(raw, dict):
         raise ValueError(f"Expected YAML mapping in {path}")
     model_names = {f.name for f in fields(LoopedTransformerConfig)}
@@ -319,8 +493,10 @@ def load_yaml_config(path: str | Path) -> tuple[LoopedTransformerConfig, TrainCo
         extra_top = sorted(set(raw) - {"model", "train"})
         if extra_top:
             raise ValueError(f"Unknown top-level YAML keys in {path}: {extra_top}")
-        model_raw = raw.get("model") or {}
-        train_raw = raw.get("train") or {}
+        m_val = raw.get("model")
+        t_val = raw.get("train")
+        model_raw = {} if m_val is None else m_val
+        train_raw = {} if t_val is None else t_val
         for section, sec_raw in (("model", model_raw), ("train", train_raw)):
             if not isinstance(sec_raw, dict):
                 raise ValueError(f"YAML section '{section}' in {path} must be a mapping")
@@ -336,4 +512,11 @@ def load_yaml_config(path: str | Path) -> tuple[LoopedTransformerConfig, TrainCo
         unknown = sorted(set(raw) - model_names - train_names)
         if unknown:
             raise ValueError(f"Unknown keys in YAML {path}: {unknown}")
-    return LoopedTransformerConfig.from_dict(model_raw), TrainConfig.from_dict(train_raw)
+    model_cfg = LoopedTransformerConfig.from_dict(model_raw)
+    train_cfg = TrainConfig.from_dict(train_raw)
+    if train_cfg.seq_len > model_cfg.max_seq_len:
+        raise ValueError(
+            f"train.seq_len ({train_cfg.seq_len}) must be <= model.max_seq_len "
+            f"({model_cfg.max_seq_len}) in {path}"
+        )
+    return model_cfg, train_cfg

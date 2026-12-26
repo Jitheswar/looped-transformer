@@ -16,7 +16,11 @@ _ADAMW_ONLY_TOKENS = ("tok_emb", "lm_head", "step_emb")
 
 
 def _clean_param_name(name: str) -> str:
-    return name.replace("_fsdp_wrapped_module.", "").replace("module.", "")
+    return (
+        name.replace("_fsdp_wrapped_module.", "")
+        .replace("_orig_mod.", "")
+        .replace("module.", "")
+    )
 
 
 def _is_muon_param(clean_name: str, shape: tuple[int, ...]) -> bool:
@@ -64,7 +68,7 @@ def _newton_schulz_5(
             buf_a = torch.empty((m, n), dtype=compute_dtype, device=x.device)
             buf_b = (
                 torch.empty((m, n), dtype=compute_dtype, device=x.device)
-                if steps > 1
+                if (steps > 1 or _scratch_pool is not None)
                 else buf_a
             )
             if _scratch_pool is not None:
@@ -222,13 +226,30 @@ class HybridMuonAdamW(torch.optim.Optimizer):
         nesterov = bool(group.get("nesterov", True))
         orig_shapes: list[tuple[int, ...]] = group["orig_shapes"]
 
+        params: list[nn.Parameter] = group["params"]
+        fsdp_has_grad: list[int] | None = None
+        if is_dist and any(p.ndim == 1 for p in params):
+            first_dev = next(p.device for p in params if p.ndim == 1)
+            comm_device = torch.device("cpu") if dist.get_backend() == "gloo" else first_dev
+            has_grad_t = torch.tensor(
+                [1 if (p.grad is not None and p.numel() > 0) else 0 for p in params],
+                dtype=torch.int32,
+                device=comm_device,
+            )
+            dist.all_reduce(has_grad_t, op=dist.ReduceOp.MAX)
+            fsdp_has_grad = has_grad_t.tolist()
+
         scratch_pool: dict[
             tuple[torch.device, torch.dtype, int, int], tuple[Tensor, Tensor, Tensor, Tensor]
         ] = {}
-        for p, orig_shape in zip(group["params"], orig_shapes):
+        for idx, (p, orig_shape) in enumerate(zip(params, orig_shapes)):
             rows, cols = orig_shape
             is_fsdp_shard = is_dist and p.ndim == 1
-            if p.grad is None and not is_fsdp_shard:
+            if is_fsdp_shard:
+                assert fsdp_has_grad is not None
+                if fsdp_has_grad[idx] == 0:
+                    continue
+            elif p.grad is None:
                 continue
 
             world_key = (id(p), dist.get_world_size()) if is_fsdp_shard else None
@@ -315,7 +336,7 @@ class HybridMuonAdamW(torch.optim.Optimizer):
                     state["step"] = torch.tensor(0.0, dtype=torch.float32, device=p.device)
                     state["exp_avg"] = torch.zeros_like(p)
                     state["exp_avg_sq"] = torch.zeros_like(p)
-                elif state["step"].device != p.device:
+                elif state["step"].device != p.device or state["step"].dtype != torch.float32:
                     state["step"] = state["step"].to(device=p.device, dtype=torch.float32)
                 key = (p.device, p.dtype)
                 bucket = fused_buckets.get(key)
@@ -355,6 +376,8 @@ class HybridMuonAdamW(torch.optim.Optimizer):
                 state["step"] = torch.tensor(0.0, dtype=torch.float32)
                 state["exp_avg"] = torch.zeros_like(p)
                 state["exp_avg_sq"] = torch.zeros_like(p)
+            elif state["step"].dtype != torch.float32:
+                state["step"] = state["step"].to(dtype=torch.float32)
             exp_avg: Tensor = state["exp_avg"]
             exp_avg_sq: Tensor = state["exp_avg_sq"]
             step_t: Tensor = state["step"]

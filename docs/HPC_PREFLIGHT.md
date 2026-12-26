@@ -18,7 +18,7 @@ Pre-flight readiness summary for `looped-transformer/` ahead of the Jan 27 HPC a
 | Est. Peak VRAM / GPU (3× A100-80GB) | `48.69 GB` | `60.55 GB` |
 | Headroom (for `torch.compile` & fragmentation) | `31.31 GB` | `19.45 GB` |
 | Next Power-of-2 `micro_batch_size` VRAM | `93.03 GB` (`mb=64`, OOM) | `109.07 GB` (`mb=8`, OOM) |
-| Est. Wall Time @ 35% MFU (2.98B tokens) | `13.9h` | `141.4h` |
+| Est. Wall Time @ 35% MFU (2.98B tokens) | `13.4h` | `132.9h` |
 | Tokenizer | `hf:tokenizers/looped_50k/tokenizer.json` | `hf:tokenizers/looped_50k/tokenizer.json` |
 | Data Dir | `data/pilot_mix_shards` | `data/pilot_mix_shards` |
 | Preemption Drill Status | **PASS** (`SIGTERM` + `--resume auto`, `0.000e+00` diff) | **PASS** (shared `train.py` / `checkpoint.py` path) |

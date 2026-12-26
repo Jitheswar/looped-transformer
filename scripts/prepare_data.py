@@ -8,8 +8,10 @@ import array
 from collections import deque
 import hashlib
 import json
+import math
 from pathlib import Path
 from typing import Any
+import warnings
 
 import numpy as np
 
@@ -20,7 +22,11 @@ from looped_tf.data_mix import (
     load_mix_config,
     validate_mix_config,
 )
-from looped_tf.decontaminate import DecontaminationIndex, build_decontamination_index
+from looped_tf.decontaminate import (
+    INDEX_FORMAT_VERSION,
+    DecontaminationIndex,
+    build_decontamination_index,
+)
 from looped_tf.tokenizer import LoopedTokenizer
 
 
@@ -54,11 +60,20 @@ def _route_is_val(doc: str, domain_name: str, val_ratio: float, seed: int) -> bo
 def _split_openr1_doc(doc: str) -> tuple[str, str, str] | None:
     """Split a formatted ``openr1_math`` doc into ``(prefix, trace, suffix)`` spans.
 
-    Matches only the outer wrapper emitted by ``format_openr1_math_row`` so any
-    stray ``<|think|>`` / ``<|/think|>`` / ``<|im_end|>`` inside the problem,
-    trace, or answer stays inside an ordinary-text span encoded with
+    Prefers exact structured spans attached by ``format_openr1_math_row`` so any
+    injected ``\\n\\n<|think|>\\n`` / ``\\n<|/think|>`` / ``<|im_end|>`` inside the
+    problem, trace, or answer stays inside an ordinary-text span encoded with
     ``allow_special=False``.
     """
+    structured = getattr(doc, "openr1_spans", None)
+    if (
+        isinstance(structured, tuple)
+        and len(structured) == 3
+        and all(isinstance(s, str) for s in structured)
+        and f"{structured[0]}<|think|>{structured[1]}<|/think|>{structured[2]}" == str(doc)
+    ):
+        return structured
+
     start_marker = "\n\n<|think|>\n"
     end_marker = "\n<|/think|>"
     s_idx = doc.find(start_marker)
@@ -83,7 +98,7 @@ def _encode_batch_for_pretrain(
         return []
     has_think_ids = tokenizer.think_start_id is not None and tokenizer.think_end_id is not None
     if not (has_think_ids and dom_item.doc_format == "openr1_math"):
-        return tokenizer.encode_batch(texts)
+        return tokenizer.encode_batch([str(t) for t in texts])
 
     results: list[list[int]] = [[] for _ in texts]
     plain_positions: list[int] = []
@@ -104,7 +119,7 @@ def _encode_batch_for_pretrain(
             r1_entries.append((pos, start, has_suffix))
             continue
         plain_positions.append(pos)
-        plain_texts.append(doc_text)
+        plain_texts.append(str(doc_text))
 
     if plain_texts:
         encoded_plain = tokenizer.encode_batch(plain_texts)
@@ -230,8 +245,8 @@ def _parse_domain_cli(raw: str) -> DomainSpec:
             path = rest[:colon_idx]
         except ValueError:
             pass
-    if weight <= 0.0:
-        raise ValueError(f"Domain weight must be positive for {name!r}, got {weight}")
+    if not (math.isfinite(weight) and weight > 0.0):
+        raise ValueError(f"Domain weight must be finite and positive for {name!r}, got {weight}")
     return DomainSpec(name=name.strip(), path=path.strip(), weight=weight)
 
 
@@ -261,12 +276,37 @@ def prepare_dataset(
     """Tokenize and mix domains into binary train/val shards and write `meta.json`."""
     if not domains:
         raise ValueError("At least one domain source must be provided")
-    if shard_size < 1:
-        raise ValueError(f"shard_size must be >= 1, got {shard_size}")
-    if val_tokens is not None and val_tokens < 0:
-        raise ValueError(f"val_tokens must be >= 0, got {val_tokens}")
-    if encode_batch_size < 1:
-        raise ValueError(f"encode_batch_size must be >= 1, got {encode_batch_size}")
+    seen_names: set[str] = set()
+    for dom in domains:
+        if not isinstance(dom.name, str) or not dom.name.strip():
+            raise ValueError(f"Domain name must be a non-empty string, got {dom.name!r}")
+        if dom.name in seen_names:
+            raise ValueError(f"Duplicate domain name: {dom.name!r}")
+        seen_names.add(dom.name)
+        if (
+            isinstance(dom.weight, bool)
+            or not isinstance(dom.weight, (int, float))
+            or not (math.isfinite(dom.weight) and dom.weight > 0.0)
+        ):
+            raise ValueError(f"Domain weight must be finite and > 0 for {dom.name!r}, got {dom.weight!r}")
+    if (
+        isinstance(val_ratio, bool)
+        or not isinstance(val_ratio, (int, float))
+        or not (math.isfinite(val_ratio) and 0.0 <= val_ratio <= 1.0)
+    ):
+        raise ValueError(f"val_ratio must be finite and in [0.0, 1.0], got {val_ratio!r}")
+    if max_tokens is not None and (
+        isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1
+    ):
+        raise ValueError(f"max_tokens must be an integer >= 1, got {max_tokens!r}")
+    if isinstance(shard_size, bool) or not isinstance(shard_size, int) or shard_size < 1:
+        raise ValueError(f"shard_size must be >= 1, got {shard_size!r}")
+    if val_tokens is not None and (
+        isinstance(val_tokens, bool) or not isinstance(val_tokens, int) or val_tokens < 0
+    ):
+        raise ValueError(f"val_tokens must be >= 0, got {val_tokens!r}")
+    if isinstance(encode_batch_size, bool) or not isinstance(encode_batch_size, int) or encode_batch_size < 1:
+        raise ValueError(f"encode_batch_size must be >= 1, got {encode_batch_size!r}")
 
     resolved_tok_spec = tokenizer_spec if tokenizer_spec is not None else encoding_name
 
@@ -277,16 +317,17 @@ def prepare_dataset(
         spec=resolved_tok_spec,
         vocab_size_override=vocab_size_override,
     )
+    effective_vocab = max(tokenizer.vocab_size, tokenizer.raw_vocab_size)
     if dtype_override is not None:
         if dtype_override not in ("uint16", "uint32"):
             raise ValueError(f"Unsupported dtype {dtype_override!r}; expected 'uint16' or 'uint32'")
-        if dtype_override == "uint16" and tokenizer.vocab_size > 65535:
+        if dtype_override == "uint16" and effective_vocab > 65535:
             raise ValueError(
-                f"vocab_size ({tokenizer.vocab_size}) exceeds uint16 max (65535); use 'uint32'."
+                f"vocab_size ({effective_vocab}) exceeds uint16 max (65535); use 'uint32'."
             )
         dtype_name = dtype_override
     else:
-        dtype_name = "uint16" if tokenizer.vocab_size < 65536 else "uint32"
+        dtype_name = "uint16" if effective_vocab < 65536 else "uint32"
     np_dtype = np.uint16 if dtype_name == "uint16" else np.uint32
 
     decontam: DecontaminationIndex | None = None
@@ -299,6 +340,17 @@ def prepare_dataset(
         )
     elif decontaminate_index is not None and Path(decontaminate_index).is_file():
         decontam = DecontaminationIndex.load(decontaminate_index)
+        if decontam.format_version < INDEX_FORMAT_VERSION or (
+            decontam.config_hash is None and len(decontam.short_hashes) == 0
+        ):
+            warnings.warn(
+                f"Loaded legacy v1 decontamination index {decontaminate_index} "
+                f"(short_hashes={len(decontam.short_hashes)}, config_hash={decontam.config_hash!r}); "
+                f"short benchmark items (< {decontam.n} words) will not be filtered. "
+                "Rebuild with --decontaminate-benchmarks to generate a v2 index.",
+                UserWarning,
+                stacklevel=2,
+            )
     elif decontaminate_index is not None:
         raise FileNotFoundError(
             f"Decontamination index not found at {decontaminate_index} and no "
@@ -334,18 +386,53 @@ def prepare_dataset(
     domain_buffers: list[deque[tuple[str, list[int], int, int]]] = [deque() for _ in domains]
     domain_tail_seen = [0] * len(domains)
     domain_tail_dropped = [0] * len(domains)
-    # Guard against cycling infinitely when all docs in a domain hash to val and val_tokens is full.
-    domain_val_skipped_since_write = [0] * len(domains)
-    domain_seen_in_cycle = [0] * len(domains)
+    # Per-pass termination tracking: guards against infinite loops when all docs in a domain are
+    # filtered by decontamination or overflow val_tokens, while preserving bit-exact parity
+    # across encode_batch_size values.
+    domain_clean_in_pass = [0] * len(domains)
+    domain_wrote_in_pass = [False] * len(domains)
+    domain_wrote_train_in_pass = [False] * len(domains)
+    domain_pass_ended = [False] * len(domains)
 
     use_explicit_val = val_input is not None
     total_written = 0
+
+    def _can_start_new_pass(dom_idx: int) -> bool:
+        if max_tokens is None:
+            return False
+        if domain_clean_in_pass[dom_idx] == 0:
+            return False
+        if not domain_wrote_in_pass[dom_idx]:
+            return False
+        if (
+            not use_explicit_val
+            and val_tokens is not None
+            and val_writer.pending_total_tokens >= val_tokens
+            and not domain_wrote_train_in_pass[dom_idx]
+        ):
+            return False
+        return True
 
     def _refill_domain(dom_idx: int) -> None:
         buf = domain_buffers[dom_idx]
         if buf or src_exhausted[dom_idx]:
             return
         dom = domains[dom_idx]
+        if domain_pass_ended[dom_idx]:
+            if not _can_start_new_pass(dom_idx):
+                src_exhausted[dom_idx] = True
+                return
+            domain_pass_ended[dom_idx] = False
+            domain_clean_in_pass[dom_idx] = 0
+            domain_wrote_in_pass[dom_idx] = False
+            domain_wrote_train_in_pass[dom_idx] = False
+            iterators[dom_idx] = iter_documents(
+                dom.path,
+                text_field=dom.text_field,
+                data_dirs=dom.data_dirs,
+                doc_format=dom.doc_format,
+            )
+
         raw_items: list[tuple[str, int, int]] = []
         seen_acc = domain_tail_seen[dom_idx]
         dropped_acc = domain_tail_dropped[dom_idx]
@@ -356,15 +443,20 @@ def prepare_dataset(
             try:
                 doc = next(iterators[dom_idx])
             except StopIteration:
-                if max_tokens is None:
+                if max_tokens is None or domain_clean_in_pass[dom_idx] == 0:
                     src_exhausted[dom_idx] = True
                     break
-                # Stop cycling if an entire pass wrote zero docs (e.g. all docs overflowed val_tokens).
-                if domain_seen_in_cycle[dom_idx] > 0 and domain_val_skipped_since_write[dom_idx] >= domain_seen_in_cycle[dom_idx]:
+                if raw_items:
+                    # Wait for the outer loop to drain buffered docs from this pass before
+                    # deciding whether the pass wrote any docs and whether to reopen.
+                    domain_pass_ended[dom_idx] = True
+                    break
+                if not _can_start_new_pass(dom_idx):
                     src_exhausted[dom_idx] = True
                     break
-                domain_seen_in_cycle[dom_idx] = 0
-                domain_val_skipped_since_write[dom_idx] = 0
+                domain_clean_in_pass[dom_idx] = 0
+                domain_wrote_in_pass[dom_idx] = False
+                domain_wrote_train_in_pass[dom_idx] = False
                 iterators[dom_idx] = iter_documents(
                     dom.path,
                     text_field=dom.text_field,
@@ -378,10 +470,10 @@ def prepare_dataset(
                     break
 
             seen_acc += 1
-            domain_seen_in_cycle[dom_idx] += 1
             if decontam is not None and decontam.is_contaminated(doc):
                 dropped_acc += 1
                 continue
+            domain_clean_in_pass[dom_idx] += 1
             raw_items.append((doc, seen_acc, dropped_acc))
             seen_acc = 0
             dropped_acc = 0
@@ -438,13 +530,14 @@ def prepare_dataset(
             if val_tokens is not None and val_writer.pending_total_tokens >= val_tokens:
                 # Never fall through to train once the val cap is reached; otherwise
                 # recycled or duplicate val-hashed docs leak into the training split.
-                domain_val_skipped_since_write[d_idx] += 1
                 continue
             val_writer.write(tokens)
+            domain_wrote_in_pass[d_idx] = True
         else:
             train_writer.write(tokens)
+            domain_wrote_in_pass[d_idx] = True
+            domain_wrote_train_in_pass[d_idx] = True
 
-        domain_val_skipped_since_write[d_idx] = 0
         domain_doc_counts[dom_item.name] += 1
         n_tok = len(tokens)
         domain_actual_tokens[d_idx] += n_tok

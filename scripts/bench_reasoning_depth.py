@@ -244,7 +244,7 @@ def train_reasoning_model(
         batch_size=batch_size,
         seq_len=generator.sequence_length(k_train_max),
         lr=lr,
-        muon_lr=muon_lr,
+        muon_lr=muon_lr if optimizer_name == "muon" else None,
         weight_decay=weight_decay,
         warmup_steps=min(warmup_steps, max_steps),
         max_steps=max_steps,
@@ -372,15 +372,20 @@ def train_reasoning_model(
             "num_steps_r": warmup_r,
             "wall_time_sec": time.perf_counter() - t_w_start,
         }
-        # Fresh optimizer (resetting Stage-1 momentum) with decoupled AdamW/Muon LR for Stage 2.
-        post_muon_lr = muon_lr if muon_lr is not None else 5.0e-4
-        post_adamw_lr = lr if muon_lr is not None else 3.0e-3
+        # Fresh optimizer (resetting Stage-1 momentum), preserving caller lr for Stage 2.
+        post_adamw_lr = lr
+        post_muon_lr = (
+            (muon_lr if muon_lr is not None else 5.0e-4)
+            if optimizer_name == "muon"
+            else None
+        )
         train_cfg.lr = post_adamw_lr
         train_cfg.muon_lr = post_muon_lr
         optimizer = build_optimizer(model, train_cfg)
+        muon_desc = f", muon_lr={post_muon_lr:.1e}" if post_muon_lr is not None else ""
         print(
             f"  [post-warmup opt] fresh {optimizer_name}: "
-            f"adamw_lr={post_adamw_lr:.1e}, muon_lr={post_muon_lr:.1e}"
+            f"adamw_lr={post_adamw_lr:.1e}{muon_desc}"
         )
     else:
         optimizer = build_optimizer(model, train_cfg)
@@ -433,8 +438,9 @@ def train_reasoning_model(
         f"[train:{task}] params={n_params:,} | loss_mode={generator.loss_mode} "
         f"| k=[{k_train_min},{k_train_max}] curriculum={eff_hop_curriculum} T_train={train_max_len} | B={batch_size} "
         f"| r_mean={model_cfg.r_mean} [{model_cfg.r_min},{model_cfg.r_max}] k_bptt={model_cfg.k_bptt} "
-        f"| opt={optimizer_name} lr={train_cfg.lr:.1e} muon_lr={train_cfg.muon_lr} "
-        f"compile={do_compile} max_steps={max_steps}"
+        f"| opt={optimizer_name} lr={train_cfg.lr:.1e}"
+        + (f" muon_lr={train_cfg.muon_lr}" if optimizer_name == "muon" else "")
+        + f" compile={do_compile} max_steps={max_steps}"
     )
 
     if device.type == "cuda":
@@ -571,6 +577,14 @@ def train_reasoning_model(
         "loss_mode": generator.loss_mode,
         "num_nodes": getattr(generator, "num_nodes", None),
         "arch": f"{model_cfg.prelude_layers}-{model_cfg.core_layers}-{model_cfg.coda_layers}",
+        "d_model": int(model_cfg.d_model),
+        "n_heads": int(model_cfg.n_heads),
+        "n_kv_heads": int(model_cfg.n_kv_heads),
+        "mlp_hidden_dim": int(model_cfg.mlp_hidden_dim),
+        "vocab_size": int(model_cfg.vocab_size),
+        "use_qk_norm": bool(model_cfg.use_qk_norm),
+        "use_gated_attn": bool(model_cfg.use_gated_attn),
+        "use_mtp": bool(model_cfg.use_mtp),
         "core_norm_post_init_scale": float(model_cfg.core_norm_post_init_scale),
         "core_norm_post_lr_mult": float(core_norm_post_lr_mult),
         "params": int(n_params),
@@ -587,7 +601,11 @@ def train_reasoning_model(
         "core_norm_post_rms": float(core_norm_post_rms),
         "batch_size": int(batch_size),
         "lr": float(train_cfg.lr),
-        "muon_lr": float(train_cfg.muon_lr) if train_cfg.muon_lr is not None else None,
+        "muon_lr": (
+            float(train_cfg.muon_lr)
+            if (optimizer_name == "muon" and train_cfg.muon_lr is not None)
+            else None
+        ),
         "use_hop_curriculum": eff_hop_curriculum,
         "optimizer": optimizer_name,
         "compile_model": do_compile,
@@ -1158,10 +1176,36 @@ def _diagnose_task(res: dict[str, Any]) -> list[str]:
 
 
 def render_markdown_report(results: list[dict[str, Any]]) -> str:
+    header_parts: list[str] = []
+    if results:
+        t0 = results[0].get("training", {})
+        if "arch" in t0:
+            header_parts.append(f"`{t0['arch']}`")
+        for key in (
+            "d_model",
+            "n_heads",
+            "n_kv_heads",
+            "mlp_hidden_dim",
+            "vocab_size",
+            "use_qk_norm",
+            "use_gated_attn",
+            "use_mtp",
+        ):
+            if key in t0:
+                header_parts.append(f"`{key}={t0[key]}`")
+        if "optimizer" in t0:
+            header_parts.append(f'`optimizer="{t0["optimizer"]}"`')
+        if "dtype" in t0:
+            header_parts.append(f"`{t0['dtype']}`")
+    model_line = (
+        f"Model: `PreludeCoreCodaLM` ({', '.join(header_parts)})."
+        if header_parts
+        else "Model: `PreludeCoreCodaLM`."
+    )
     lines: list[str] = [
         "# Synthetic Multi-Step Reasoning Depth & KV-Cache Integrity Report",
         "",
-        "Model: `PreludeCoreCodaLM` (`2-4-2`, `d_model=256`, `n_heads=4`, `n_kv_heads=2`, `mlp_hidden_dim=688`, `vocab_size=256`, `use_qk_norm=True`, `use_gated_attn=True`, `use_mtp=False`, `optimizer=\"muon\"`, `bfloat16`).",
+        model_line,
         "",
     ]
 
@@ -1189,7 +1233,11 @@ def render_markdown_report(results: list[dict[str, Any]]) -> str:
                 f"| Loss Mode | `{train['loss_mode']}` |",
                 f"| Steps Run / Max | `{train['steps_run']} / {train['max_steps']}` (early_stop=`{train['early_stopped']}`) |",
                 f"| Batch Size / LR / Opt | `B={train['batch_size']}`, `lr={train['lr']:.1e}`"
-                + (f" (`muon_lr={train['muon_lr']:.1e}`)" if train.get("muon_lr") is not None else "")
+                + (
+                    f" (`muon_lr={train['muon_lr']:.1e}`)"
+                    if (train.get("optimizer") == "muon" and train.get("muon_lr") is not None)
+                    else ""
+                )
                 + f", `{train['optimizer']}` |",
                 f"| Wall Time (s) | `{train['wall_time_sec']:.1f}` |",
                 f"| Peak VRAM (MB) | `{train['peak_vram_mb']:.1f}` |",
@@ -1517,7 +1565,11 @@ def main() -> None:
     for task in tasks:
         task_bs = args.batch_size if args.batch_size is not None else (32 if task == "pointer" else 64)
         task_lr = args.lr if args.lr is not None else (3.0e-3 if task == "pointer" else 1.5e-3)
-        task_muon_lr = args.muon_lr if args.muon_lr is not None else (5.0e-4 if task == "pointer" else None)
+        task_muon_lr = (
+            args.muon_lr
+            if (args.muon_lr is not None and args.optimizer == "muon")
+            else (5.0e-4 if (task == "pointer" and args.optimizer == "muon") else None)
+        )
         task_curr = args.hop_curriculum or (task == "pointer")
         gen_tmp = make_task_generator(task, num_nodes=args.num_nodes, loss_mode=args.loss_mode)
         max_needed_len = max(

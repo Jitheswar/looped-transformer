@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 import torch
+
+pytest.importorskip("lm_eval")
 from lm_eval.api.instance import Instance
 from lm_eval.api.registry import get_model
 

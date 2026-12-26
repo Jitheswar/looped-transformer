@@ -169,6 +169,12 @@ class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
             else None
         )
         grad_w_c: Tensor | None = None
+        accum_triton_gw_fp32 = (
+            use_triton
+            and need_gw
+            and n_tokens > chunk_size
+            and compute_dtype != torch.float32
+        )
         grad_w_f: Tensor | None = (
             torch.zeros((vocab_size, d_model), device=dev, dtype=torch.float32)
             if (need_gw and not use_triton)
@@ -202,7 +208,14 @@ class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
                     if need_gh and grad_h is not None:
                         grad_h[start:end] = (dl_c @ w_c).to(orig_h_dtype)
                     if need_gw:
-                        if grad_w_c is None:
+                        if accum_triton_gw_fp32:
+                            chunk_gw = dl_c.T @ h_c_comp
+                            if grad_w_f is None:
+                                grad_w_f = chunk_gw.float()
+                            else:
+                                grad_w_f.add_(chunk_gw)
+                            del chunk_gw
+                        elif grad_w_c is None:
                             grad_w_c = dl_c.T @ h_c_comp
                         else:
                             grad_w_c.addmm_(dl_c.T, h_c_comp)
@@ -240,15 +253,14 @@ class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
             if grad_h is not None:
                 grad_h.mul_(inv_n.to(orig_h_dtype))
             if need_gw:
-                if use_triton:
+                if grad_w_f is not None:
+                    grad_w = grad_w_f.mul_(inv_n).to(orig_w_dtype)
+                    del grad_w_f
+                else:
                     assert grad_w_c is not None
                     grad_w = grad_w_c.to(orig_w_dtype)
                     grad_w.mul_(inv_n.to(orig_w_dtype))
                     del grad_w_c
-                else:
-                    assert grad_w_f is not None
-                    grad_w = grad_w_f.mul_(inv_n).to(orig_w_dtype)
-                    del grad_w_f
             else:
                 grad_w = None
             ctx.save_for_backward(
@@ -303,6 +315,8 @@ class MTPHead(nn.Module):
         position_ids: Tensor | None = None,
         attn_mask: Tensor | None = None,
     ) -> Tensor:
+        if position_ids is not None and not torch.compiler.is_compiling():
+            rope.ensure_capacity(h_prev.shape[1], h_prev.device, position_ids=position_ids)
         fused = self.proj(torch.cat([self.norm_h(h_prev), self.norm_e(e_next)], dim=-1))
         # Lossless widening under autocast(bf16) so mtp_head.block matches Prelude/Coda input dtype
         # and avoids an extra torch.compile specialization on TransformerBlock.forward.
@@ -468,6 +482,12 @@ class PreludeCoreCodaLM(nn.Module):
         cache_slot_indices: Tensor | None = None,
     ) -> Tensor:
         """Run token embedding + Prelude blocks to produce static anchor `e: [B, T, D]`."""
+        if (
+            position_ids is not None
+            and self._compiled_mode is not None
+            and not torch.compiler.is_compiling()
+        ):
+            self.rope.ensure_capacity(input_ids.shape[1], input_ids.device, position_ids=position_ids)
         x = self.tok_emb(input_ids)
         for idx, block in enumerate(self.prelude):
             # Avoid Dynamo guard specialization on layer_idx when KV cache is unused.
@@ -500,27 +520,47 @@ class PreludeCoreCodaLM(nn.Module):
         s: Tensor,
         e: Tensor,
         loop_state: Tensor | None = None,
-        step_idx: int = 0,
+        step_idx: int | Tensor = 0,
         position_ids: Tensor | None = None,
         attn_mask: Tensor | None = None,
         kv_cache: BaseLoopedKVCache | None = None,
         cache_slot_indices: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None]:
         """Execute one recurrent Core iteration, returning `(s_next, loop_state_next)`."""
+        if (
+            position_ids is not None
+            and self._compiled_mode is not None
+            and not torch.compiler.is_compiling()
+        ):
+            self.rope.ensure_capacity(s.shape[1], s.device, position_ids=position_ids)
         s_in = self.adapter(torch.cat([s, e], dim=-1))
         # Lossless widening under autocast(bf16) with fp32 master weights: adapter (Linear) emits
         # bf16 while SandwichNorm emits fp32, which otherwise doubles core[0] compile graphs.
         if s_in.dtype != s.dtype:
             s_in = s_in.to(s.dtype)
         if self.step_emb is not None:
-            clamped_idx = min(step_idx, self.step_emb.num_embeddings - 1)
-            idx_t = torch.tensor(clamped_idx, device=s_in.device, dtype=torch.long)
-            s_in = s_in + self.step_emb(idx_t)
+            max_idx = self.step_emb.num_embeddings - 1
+            if isinstance(step_idx, Tensor):
+                if step_idx.ndim == 0:
+                    idx_t = step_idx.to(device=s_in.device, dtype=torch.long).clamp(0, max_idx)
+                    s_in = s_in + self.step_emb(idx_t)
+                elif step_idx.ndim == 1 and step_idx.shape[0] == s_in.shape[0]:
+                    idx_t = step_idx.to(device=s_in.device, dtype=torch.long).clamp(0, max_idx)
+                    s_in = s_in + self.step_emb(idx_t).unsqueeze(1)
+                else:
+                    raise ValueError(
+                        f"Tensor step_idx must be scalar or 1D of shape ({s_in.shape[0]},), "
+                        f"got shape {tuple(step_idx.shape)}"
+                    )
+            else:
+                clamped_idx = max(0, min(int(step_idx), max_idx))
+                idx_t = torch.tensor(clamped_idx, device=s_in.device, dtype=torch.long)
+                s_in = s_in + self.step_emb(idx_t)
 
         x = s_in
         base_layer = self.config.prelude_layers
         # Avoid Dynamo guard specialization on layer_idx / step_idx when KV cache is unused.
-        block_step_idx = step_idx if kv_cache is not None else 0
+        block_step_idx: int | Tensor = step_idx if kv_cache is not None else 0
         use_ckpt = (
             self.activation_checkpointing
             and self.training
@@ -566,19 +606,13 @@ class PreludeCoreCodaLM(nn.Module):
         self,
         s: Tensor,
         e: Tensor,
-        step_idx: int = 0,
+        step_idx: int | Tensor = 0,
         position_ids: Tensor | None = None,
         attn_mask: Tensor | None = None,
         kv_cache: BaseLoopedKVCache | None = None,
         cache_slot_indices: Tensor | None = None,
     ) -> Tensor:
         """Execute one recurrent iteration of the weight-shared Core with mandatory `e` injection."""
-        if (
-            position_ids is not None
-            and self._compiled_mode is not None
-            and not torch.compiler.is_compiling()
-        ):
-            self.rope.ensure_capacity(s.shape[1], s.device, position_ids=position_ids)
         s_next, _ = self.core_step_stateful(
             s,
             e,
@@ -600,6 +634,12 @@ class PreludeCoreCodaLM(nn.Module):
         cache_slot_indices: Tensor | None = None,
     ) -> Tensor:
         """Run Coda blocks returning pre-norm hidden state `x: [B, T, D]`."""
+        if (
+            position_ids is not None
+            and self._compiled_mode is not None
+            and not torch.compiler.is_compiling()
+        ):
+            self.rope.ensure_capacity(s.shape[1], s.device, position_ids=position_ids)
         x = s
         base_layer = self.config.prelude_layers + self.config.core_layers
         for offset, block in enumerate(self.coda):
@@ -627,12 +667,6 @@ class PreludeCoreCodaLM(nn.Module):
         cache_slot_indices: Tensor | None = None,
     ) -> Tensor:
         """Run Coda blocks + final RMSNorm + LM head on recurrent state `s`."""
-        if (
-            position_ids is not None
-            and self._compiled_mode is not None
-            and not torch.compiler.is_compiling()
-        ):
-            self.rope.ensure_capacity(s.shape[1], s.device, position_ids=position_ids)
         x = self.run_coda_hidden(
             s,
             position_ids=position_ids,
@@ -764,6 +798,18 @@ class PreludeCoreCodaLM(nn.Module):
             and mtp_next_tokens is not None
             and h_coda.shape[1] > 1
         )
+        mtp_position_ids: Tensor | None = None
+        mtp_attn_mask: Tensor | None = None
+        if has_mtp:
+            if position_ids is not None:
+                mtp_position_ids = position_ids[..., :-1]
+            if attn_mask is not None:
+                if attn_mask.ndim >= 2:
+                    q_slice = slice(None, -1) if attn_mask.shape[-2] > 1 else slice(None)
+                    k_slice = slice(None, -1) if attn_mask.shape[-1] > 1 else slice(None)
+                    mtp_attn_mask = attn_mask[..., q_slice, k_slice]
+                else:
+                    mtp_attn_mask = attn_mask[..., :-1]
         if labels is not None:
             loss_main = chunked_linear_cross_entropy(
                 self.final_norm(h_coda),
@@ -775,7 +821,13 @@ class PreludeCoreCodaLM(nn.Module):
             if has_mtp:
                 assert mtp_next_tokens is not None
                 e_next = self.tok_emb(mtp_next_tokens)
-                h_mtp = self.mtp_head(h_coda[:, :-1, :], e_next, rope=self.rope)
+                h_mtp = self.mtp_head(
+                    h_coda[:, :-1, :],
+                    e_next,
+                    rope=self.rope,
+                    position_ids=mtp_position_ids,
+                    attn_mask=mtp_attn_mask,
+                )
                 loss_mtp = chunked_linear_cross_entropy(
                     self.final_norm(h_mtp),
                     self.lm_head.weight,
@@ -808,7 +860,13 @@ class PreludeCoreCodaLM(nn.Module):
         if has_mtp:
             assert mtp_next_tokens is not None
             e_next = self.tok_emb(mtp_next_tokens)
-            h_mtp = self.mtp_head(h_coda[:, :-1, :], e_next, rope=self.rope)
+            h_mtp = self.mtp_head(
+                h_coda[:, :-1, :],
+                e_next,
+                rope=self.rope,
+                position_ids=mtp_position_ids,
+                attn_mask=mtp_attn_mask,
+            )
             mtp_logits = self.lm_head(self.final_norm(h_mtp))
 
         aux_logits = (
@@ -827,12 +885,14 @@ class PreludeCoreCodaLM(nn.Module):
 
     def num_parameters(self, unique_only: bool = True) -> int:
         if unique_only:
-            seen: set[int] = set()
+            seen: set[tuple[str | torch.device, int]] = set()
             total = 0
             for p in self.parameters():
-                pid = p.data_ptr()
-                if pid not in seen:
-                    seen.add(pid)
+                key: tuple[str | torch.device, int] = (
+                    ("meta", id(p)) if p.is_meta else (p.device, p.data_ptr())
+                )
+                if key not in seen:
+                    seen.add(key)
                     total += p.numel()
             return total
         return sum(p.numel() for p in self.parameters())

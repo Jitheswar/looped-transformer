@@ -23,6 +23,7 @@ from looped_tf import (
     PreludeCoreCodaLM,
     RecycledFinalStateCache,
     compute_step_kl,
+    create_kv_cache,
 )
 
 
@@ -232,17 +233,21 @@ def _run_fixed_depth(
     device: torch.device,
     dtype: torch.dtype,
     max_seq_len: int = 16,
+    kv_cache_mode: str = "recycled",
 ) -> tuple[torch.Tensor, float]:
     n_total = len(requests)
     vocab = model.config.vocab_size
     d_model = model.config.d_model
     out_logits = torch.empty((n_total, vocab), device=device, dtype=dtype)
-    cache = RecycledFinalStateCache(
+    cache = create_kv_cache(
         model.config,
         batch_size=batch_size,
         max_seq_len=max_seq_len,
         device=device,
         dtype=dtype,
+        mode=kv_cache_mode,
+        max_scratch_len=1,
+        num_steps=r_max,
     )
 
     if device.type == "cuda":
@@ -267,6 +272,8 @@ def _run_fixed_depth(
             cache_slot_indices=slots_t,
             init_state=s0,
         )
+        if cache.needs_commit:
+            cache.commit_exit(slot_indices=slots_t, position_ids=pos_t)
         out_logits[start : start + b] = out.logits.squeeze(1)
 
     if device.type == "cuda":
@@ -365,11 +372,25 @@ def main() -> None:
 
     # Warmup both paths so timing reflects steady-state CUDA execution.
     warmup_reqs = requests[: min(args.batch_size, len(requests))]
-    _ = _run_fixed_depth(model, warmup_reqs, args.batch_size, args.r_max, device, dtype)
+    _ = _run_fixed_depth(
+        model,
+        warmup_reqs,
+        args.batch_size,
+        args.r_max,
+        device,
+        dtype,
+        kv_cache_mode=args.kv_cache_mode,
+    )
     _ = batcher.run(warmup_reqs)
 
     fixed_logits, fixed_time = _run_fixed_depth(
-        model, requests, args.batch_size, args.r_max, device, dtype
+        model,
+        requests,
+        args.batch_size,
+        args.r_max,
+        device,
+        dtype,
+        kv_cache_mode=args.kv_cache_mode,
     )
     cdb_res = batcher.run(requests)
 

@@ -31,7 +31,7 @@ High-signal engineering reference for coding agents working in `looped-transform
 |---|---|
 | `__init__.py` | Public package re-exports (`__all__`, 63 symbols). |
 | `config.py` | `LoopedTransformerConfig`, `TrainConfig` (aliases `micro_batch_size <-> batch_size`, `total_steps <-> max_steps`; rejects `dtype="float16"` and non-positive/bool `log_interval`), `load_yaml_config` (nested or flat YAML; rejects unknown YAML keys), valid enum sets (`VALID_KV_CACHE_MODES`, `VALID_STRATEGIES`, `VALID_DTYPES`, `VALID_OPTIMIZERS`, `VALID_HALTING_PROBES`). |
-| `norms.py` | `RMSNorm` (fp32 variance/rsqrt, cast to `input_dtype`, multiply by `self.weight`), `SandwichNorm` (`x + norm_post(sublayer(norm_pre(x)))`). |
+| `norms.py` | `RMSNorm` (fp32 variance/rsqrt and weight multiply, cast to `torch.promote_types(x.dtype, self.weight.dtype)`), `SandwichNorm` (`x + norm_post(sublayer(norm_pre(x)))`). |
 | `attention.py` | `RotaryEmbedding` (`ensure_capacity`, `get_cos_sin`), `apply_rotary_emb`, `repeat_kv`, `GQAAttention` (native SDPA `enable_gqa`, optional `use_qk_norm`, optional `use_gated_attn`). |
 | `blocks.py` | `SwiGLUMLP`, `TransformerBlock` (`sandwich_norm=False` for Prelude/Coda/MTP, `True` for Core). Keep `type(block) is TransformerBlock` intact for FSDP `ModuleWrapPolicy`. |
 | `stateloop.py` | `StateLoopCell` (Song et al. arXiv:2610.35544): opt-in persistent per-token loop memory (`use_stateloop=False` default). |
@@ -70,7 +70,7 @@ High-signal engineering reference for coding agents working in `looped-transform
 | `bench_cdb.py` | Benchmarks CDB vs fixed-depth `r_max` on synthetic 50/50 easy/hard workload + `CopyOnExitCache` parity (`--verify` asserts accuracy, throughput, zero padding). |
 | `calc_hpc_batch.py` | Analytical 3× A100-80GB FSDP1 VRAM & wall-time estimator using `meta`-device exact param counts. |
 | `launch_hpc.sh` | Production 3-GPU `torchrun` launcher (`pilot \| prod \| sft <ckpt>`) with env exports, pre-flight checks, `--dry-run`, `--resume auto`, worker-direct `SIGUSR1` preemption (`PREEMPT_GRACE_SECONDS=300`) with `LOOPED_TF_PREEMPT_DONE_FILE` sentinel preserving exit `0`. |
-| `launch_pilot.sh` | Legacy single/N-GPU launcher (`NUM_GPUS=1`, manual `latest.txt` detection; used by `verify_multigpu_fsdp.sh`). |
+| `launch_pilot.sh` | Legacy single/N-GPU launcher (`NUM_GPUS=1`, `--resume auto`, `TERM`/`USR1`/`INT` traps with `LOOPED_TF_PREEMPT_FILE`/`DONE_FILE` exiting `0` on clean preemption; used by `verify_multigpu_fsdp.sh`). |
 | `verify_multigpu_fsdp.sh` | 2-GPU FSDP1 + DCP verification (`[SKIP]` exit 0 if `<2` GPUs): runs FSDP pytest + 50-step `pilot_150m` smoke & resume drill. |
 
 ### `configs/`, `docs/`, `tokenizers/`, `ablation_runs/`
@@ -92,36 +92,36 @@ High-signal engineering reference for coding agents working in `looped-transform
 | `tokenizers/looped_50k/` | Tracked production tokenizer: `tokenizer.json` (50,304 vocab, 1 GB corpus, 165,397 docs) and `tokenizer_meta.json`. |
 | `ablation_runs/` | 19 tracked result artifacts: 8 WT103 JSONs, 5 `core_bypass_*.json` + `core_bypass_wt103.md`, 5 `reasoning_depth_*.json`. |
 
-### `tests/` (24 files, 128 tests total)
+### `tests/` (24 core files, 171 tests + 78 Pass-1 audit tests = 249 pre-Pass-2 baseline, plus Pass-2 audit suites)
 
 No custom pytest markers are declared; GPU/CUDA/FSDP tests skip at runtime via `pytest.skip` or `@pytest.mark.skipif(not torch.cuda.is_available(), ...)`. Distributed tests default to `gloo` (except `test_checkpoint_resume.py` FSDP test using `nccl` when run under `torchrun` on CUDA).
 
 | Test File | # | Skip / Hardware Behavior | Guarded Subsystems |
 |---|---:|---|---|
-| `test_checkpoint_resume.py` | 5 | CUDA-skip on bf16 & FSDP DCP | Single fp32/bf16 resume parity, FSDP DCP resume, RNG sync, rolling retention, `pilot_150m` config. |
-| `test_compile.py` | 3 | CUDA-skip on bf16 & FSDP+compile | Zero recompiles across varying `r`, bf16 compile-vs-eager parity, FSDP `ModuleWrapPolicy` + compile. |
-| `test_data_pipeline.py` | 2 | CPU (subprocess) | `prepare_data.py` memmap, domain mix weights, `uint32`, rank-sharded exact resume. |
-| `test_decontaminate.py` | 4 | CPU (subprocess) | 13-gram index roundtrip/filtering, `data_pilot_mix.yaml` validation, `openr1_math` format. |
-| `test_distributed.py` | 3 | CPU (`gloo`, `mp`) | Rank-0 depth broadcast, 1-vs-2-rank DDP loss determinism, safetensors checkpoint contract. |
-| `test_eval_adapter.py` | 7 | CPU/CUDA (`lm_eval`) | `LoopedTFHarnessLM` fixed & CDB, `recycled`/`copy_on_exit`, stats, stop strings, `byte` tok, registry. |
-| `test_eval_sweep.py` | 1 | CPU (subprocess) | `eval_sweep.py` CLI writing `sweep_results.json` & `pareto_report.md`. |
-| `test_hpc_preflight.py` | 4 | CPU (subprocess) | 3× A100-80GB config schema/VRAM gate, `calc_hpc_batch.py --json`, `launch_hpc.sh` dry runs. |
-| `test_kv_equivalence.py` | 14 | CUDA-skip on bf16 parity | `r`-invariant KV memory, fp32/bf16 parity, `Recycled` vs `CopyOnExit`, fixed-point parity, `v_scratch` reset, cached `log_p`. |
+| `test_checkpoint_resume.py` | 10 | CUDA-skip on bf16 & FSDP DCP | Single fp32/bf16 resume parity, FSDP DCP resume & reshard, RNG sync, rolling/rollback retention, `pilot_150m` config. |
+| `test_compile.py` | 3 | CUDA-skip on bf16 & FSDP+compile | Zero recompiles across varying `r`, bf16 compile-vs-eager parity, 2-rank FSDP `ModuleWrapPolicy` + compile (`buffer_dtype=fp32`, 0 recompiles). |
+| `test_data_pipeline.py` | 7 | CPU (subprocess) | `prepare_data.py` memmap, domain mix weights, `uint32`, rank-sharded exact resume. |
+| `test_decontaminate.py` | 7 | CPU (subprocess) | 13-gram index roundtrip/filtering, `data_pilot_mix.yaml` validation, `openr1_math` format. |
+| `test_distributed.py` | 4 | CPU (`gloo`, `mp`) | Rank-0 depth broadcast, 1-vs-2-rank DDP loss determinism (real `DDP.forward`), safetensors contract, DDP+Muon DCP reshard. |
+| `test_eval_adapter.py` | 12 | `importorskip("lm_eval")` | `LoopedTFHarnessLM` fixed & CDB, `recycled`/`copy_on_exit`, stats, stop strings, `byte` tok, registry. |
+| `test_eval_sweep.py` | 1 | `importorskip("lm_eval")` | `eval_sweep.py` CLI writing `sweep_results.json` & `pareto_report.md`. |
+| `test_hpc_preflight.py` | 5 | CPU (subprocess) | 3× A100-80GB config schema/VRAM gate, `calc_hpc_batch.py --json`, `launch_hpc.sh` dry runs. |
+| `test_kv_equivalence.py` | 18 | CUDA-skip on bf16 parity | `r`-invariant KV memory, fp32/bf16 parity, `Recycled` vs `CopyOnExit`, fixed-point parity, `v_scratch` reset, cached `log_p`. |
 | `test_norms_stability.py` | 4 | CUDA-skip on bf16 | SandwichNorm, no step emb default, noise-matched `s_0` RMS, bounded RMS & zero NaN/Inf `r=1..64`. |
 | `test_opt_compile.py` | 4 | All 4 CUDA-skip (`compile`, `triton`) | `position_ids` 0 graph breaks + RoPE growth, fp32 master + autocast 0 `recompile_limit`, fullgraph Triton CE. |
 | `test_opt_dataloader.py` | 6 | CPU/CUDA (parametrized) | `uint16/32->int64` exactness, `num_workers=2` resume, ChatML boundary cache & batch packing, `SFTBatchLoader` pinned async & skip. |
-| `test_opt_hotloop.py` | 8 | CUDA-skipif fused AdamW | NS5 ping-pong bit-exact parity, `HybridMuonAdamW` fused AdamW & CPU step migration, `make_adamw_optimizer` fused CUDA, `zero_grad(set_to_none=True)`, `no_sync()` + non-finite guard. |
+| `test_opt_hotloop.py` | 10 | CUDA-skipif fused AdamW | NS5 ping-pong bit-exact parity, `HybridMuonAdamW` fused AdamW & CPU step migration, `make_adamw_optimizer` fused CUDA, `zero_grad(set_to_none=True)`, `no_sync()` + non-finite guard, 1- & 2-rank `sample_depths_distributed`. |
 | `test_opt_hpc.py` | 6 | CPU (subprocess) | `NonFiniteTracker` skip/abort/spike, RFC 8259 JSON & `ENOSPC`, non-finite ckpt reject, backup rollback, corrupt `latest.txt`, `launch_hpc.sh`. |
-| `test_opt_serving.py` | 11 | CPU | `needs_commit`, recycled hint fast-path/stale guard, CDB `coda` logit reuse, `CopyOnExit` single commit, staggered `r_min`/step-emb, incremental UTF-8 & `top_p`. |
-| `test_preemption.py` | 4 | CPU/CUDA (subprocess) | `SIGTERM` + `--resume auto` for `train.py` & `sft.py`, fresh start without ckpt, incomplete dir ignore. |
-| `test_reasoning_depth.py` | 6 | CPU (subprocess) | Pointer/modular determinism & truth, causal trace masking, `bench_reasoning_depth` smoke, `halting_probe="coda"` default, `core_norm_post` knobs. |
+| `test_opt_serving.py` | 11 | CPU | `needs_commit`, recycled hint fast-path/stale guard, CDB `coda` logit reuse, `CopyOnExit` single commit, staggered `r_min`/step-emb, `CDBStreamingEngine` incremental UTF-8 & `top_p`. |
+| `test_preemption.py` | 8 | CPU/CUDA (subprocess) | `SIGTERM` + `--resume auto` for `train.py` & `sft.py`, fresh start without ckpt, incomplete dir ignore. |
+| `test_reasoning_depth.py` | 7 | CPU (subprocess) | Pointer/modular determinism & truth, causal trace masking, `bench_reasoning_depth` smoke, `halting_probe="coda"` default, `core_norm_post` knobs. |
 | `test_recurrence.py` | 3 | CPU | Invariant param count across `r`, linear FLOPs scaling, mandatory adapter injection every step. |
-| `test_serve.py` | 3 | CPU (HTTP) | Streaming vs non-streaming CDB greedy parity, `<\|im_end\|>` stop handling, HTTP/SSE endpoints & errors. |
-| `test_sft.py` | 8 | CUDA-skipif bf16 Triton | ChatML masking, no cross-boundary packing loss, chunked CE `IGNORE_INDEX`, TBPTT masked labels, SFT adapters, 3-step smoke & reload. |
+| `test_serve.py` | 9 | CPU (HTTP) | Streaming vs non-streaming CDB greedy parity, `<\|im_end\|>` stop handling, HTTP/SSE endpoints & errors. |
+| `test_sft.py` | 12 | CUDA-skipif bf16 Triton | ChatML masking, no cross-boundary packing loss, chunked CE `IGNORE_INDEX`, TBPTT masked labels, SFT adapters, 3-step smoke & reload. |
 | `test_tbptt_vram.py` | 4 | CUDA-skip on peak VRAM | Log-Normal Poisson bounds/mean, flat peak VRAM across `r=8,32,64` (`aux=0.0,0.1`), full grad flow. |
-| `test_telemetry.py` | 2 | CPU (subprocess) | `tiny_debug` telemetry JSONL & multi-depth val ppl, contraction warning triggers. |
-| `test_tokenizer.py` | 5 | CPU (`lm_eval`, subprocess) | Custom BPE training, `LoopedTokenizer` backends, code/LaTeX/digit purity, `encode_batch` & `prepare_data` bit-exact parity. |
-| `test_upgrades.py` | 11 | CUDA-skip on flat VRAM & FSDP | QK-Norm, Gated Attn, StateLoop, MTP roundtrips; Muon routing, 2-rank FSDP parity (`1e-4`), FSDP DCP resume; chunked CE; `_all_gather_1d_shards` empty/bf16/cached-lens. |
+| `test_telemetry.py` | 3 | CPU (subprocess) | `tiny_debug` telemetry JSONL & multi-depth val ppl, contraction warning triggers. |
+| `test_tokenizer.py` | 6 | CPU (`importorskip("lm_eval")` on harness section) | Custom BPE training, `LoopedTokenizer` backends, code/LaTeX/digit purity, `encode_batch` & `prepare_data` bit-exact parity. |
+| `test_upgrades.py` | 11 | CUDA-skip on flat VRAM & FSDP | QK-Norm, Gated Attn, StateLoop, MTP roundtrips (`r>1` recycled/COE + safetensors/YAML before CUDA); Muon routing, 2-rank FSDP parity (`1e-4`), 2-rank FSDP DCP resume; chunked CE; `_all_gather_1d_shards` empty/bf16/cached-lens. |
 
 ---
 
@@ -136,11 +136,11 @@ No custom pytest markers are declared; GPU/CUDA/FSDP tests skip at runtime via `
 
 ### Attention, Norms, MTP, StateLoop & Chunked CE (`attention.py`, `norms.py`, `stateloop.py`, `model.py`)
 - **Native GQA SDPA**: `GQAAttention` calls `F.scaled_dot_product_attention(..., enable_gqa=(self.n_rep > 1))` directly (no `repeat_kv` tensor copies in the hot path). Supports optional `use_qk_norm` (`q_norm`, `k_norm`: `RMSNorm(head_dim)`) and `use_gated_attn` (`sigmoid(attn_gate(x))` per head before `o_proj`).
-- **RoPE capacity vs `torch.compile`**: `RotaryEmbedding.get_cos_sin` skips `position_ids.max().item()` when `torch.compiler.is_compiling()` is True to eliminate Dynamo graph breaks (`gb0124`). `forward`, `core_step`, and `run_coda` call `rope.ensure_capacity(...)` outside compiled blocks. **Contract**: `run_prelude`, `core_step_stateful`, and `run_coda_hidden` do *not* call `ensure_capacity()` themselves — any direct caller invoking them under `torch.compile` with `position_ids` must pre-size RoPE first.
-- **RMSNorm fp32 promotion**: `RMSNorm.forward` computes variance/rsqrt in fp32, casts normalized activations to `input_dtype`, then multiplies by `self.weight`. Under `autocast(bf16)` with fp32 master weights, this promotes output to fp32 (compensated by widening guards in `model.py`; do not replace with `F.rms_norm`, see Section 6).
-- **MTP position/mask omission caveat**: `MTPHead` (sequential D=1 DeepSeek-V3 head sharing `tok_emb`, `final_norm`, `lm_head`) predicts `labels[:, 1:]`. `PreludeCoreCodaLM.forward` calls `self.mtp_head(h_coda[:, :-1, :], e_next, rope=self.rope)` **without** forwarding `position_ids` or `attn_mask` (always uses causal `0..T-2`).
+- **RoPE capacity vs `torch.compile`**: `RotaryEmbedding.get_cos_sin` skips `position_ids.max().item()` when `torch.compiler.is_compiling()` is True to eliminate Dynamo graph breaks (`gb0124`). `forward`, `core_step`, `run_coda`, `run_prelude`, `core_step_stateful`, and `run_coda_hidden` all call `self.rope.ensure_capacity(...)` outside compiled blocks when `position_ids is not None and self._compiled_mode is not None and not torch.compiler.is_compiling()`.
+- **RMSNorm fp32 promotion**: `RMSNorm.forward` computes variance/rsqrt in fp32, multiplies by `self.weight.float()`, then casts to `torch.promote_types(x.dtype, self.weight.dtype)`. Under `autocast(bf16)` with fp32 master weights, this promotes output to fp32 (compensated by widening guards in `model.py`; do not replace with `F.rms_norm`, see Section 6).
+- **MTP position/mask forwarding**: `MTPHead` (sequential D=1 DeepSeek-V3 head sharing `tok_emb`, `final_norm`, `lm_head`) predicts `labels[:, 1:]`. `PreludeCoreCodaLM.forward` calls `self.mtp_head(h_coda[:, :-1, :], e_next, rope=self.rope, position_ids=mtp_position_ids, attn_mask=mtp_attn_mask)`, forwarding sliced `mtp_position_ids` and `mtp_attn_mask` in both chunked-CE and full-logits paths.
 - **StateLoop (`stateloop.py`)**: Opt-in (`use_stateloop=False` default), `state_dim = max(16, round(D * stateloop_dim_ratio))`, fp32 selective decay, `init_loop_state(e)` zeros, detached alongside `s` at TBPTT boundaries.
-- **Chunked linear + CE precision**: `_ChunkedLinearCrossEntropyFn` (zero-recompute, saves only `(grad_h, grad_w)` so it is FSDP-reshard safe) runs Triton `_ce_inplace_fwd_bwd_kernel` (`BLOCK_SIZE=min(4096, next_pow2(V))`, `num_warps=8`, `chunk_size=1024`) on CUDA and accumulates `grad_w_c` in `compute_dtype` (e.g. bf16 under autocast), whereas the PyTorch/CPU fallback accumulates `grad_w_f` in fp32.
+- **Chunked linear + CE precision**: `_ChunkedLinearCrossEntropyFn` (zero-recompute, saves only `(grad_h, grad_w)` so it is FSDP-reshard safe) runs Triton `_ce_inplace_fwd_bwd_kernel` (`BLOCK_SIZE=min(4096, next_pow2(V))`, `num_warps=8`, `chunk_size=1024`) on CUDA and accumulates `grad_w_f` in fp32 across multi-chunk non-fp32 runs (`n_tokens > chunk_size and compute_dtype != torch.float32`); single-chunk Triton accumulates `grad_w_c` in `compute_dtype`, and the PyTorch/CPU fallback accumulates `grad_w_f` in fp32.
 
 ### TBPTT, Gradient Accumulation, Losses & Activation Checkpointing (`train_step.py`, `model.py`, `scripts/train.py`)
 - **TBPTT invariant**: `tbptt_forward_and_loss` requires `k_bptt >= 1` and `num_steps >= 1`. First `warmup = max(0, r - tbptt_k)` Core steps run under `torch.no_grad()`; `s` and `loop_state` are detached; last `min(r, tbptt_k)` steps run with autograd. Peak VRAM stays flat across `r = 8, 32, 64`.
@@ -152,20 +152,20 @@ No custom pytest markers are declared; GPU/CUDA/FSDP tests skip at runtime via `
 ### KV-Cache Modes, CDB & Serving (`kv_cache.py`, `halting.py`, `serving.py`, `scripts/serve.py`)
 - **Three KV-cache modes** (all `[layers, B, H_kv, max_seq_len, head_dim]`, dispatched by `create_kv_cache`):
   - `RecycledFinalStateCache` (`mode="recycled"`, default, `needs_commit=False`): `L_prelude + L_core + L_coda` slots (`r`-invariant memory). Overwrites Core slot each loop step. Has `set_step_hint`/`clear_step_hint` (cleared in `finally` & `reset()`), zero-copy `B=1, q=1` slice view with `mask=None`, and cached ragged mask.
-  - `CopyOnExitCache` (`mode="copy_on_exit"`, `needs_commit=True`): `r`-invariant persistent main cache + scratch buffer `(L_core + L_coda, B, H_kv, max_scratch_len, head_dim)`. `commit_exit(slot_indices, position_ids)` commits finalized scratch to main. **`reset()` must zero both `k_scratch` and `v_scratch`** (Iter 10 regression). `memory_footprint_bytes()` reports persistent main cache only (scratch is `scratch_memory_bytes()`).
+  - `CopyOnExitCache` (`mode="copy_on_exit"`, `needs_commit=True`): `r`-invariant persistent main cache + scratch buffer `(L_core + L_coda, B, H_kv, max_scratch_len, head_dim)`. `commit_exit(slot_indices=None, position_ids=None, layers="all", scratch_indices=None)` commits finalized Core and/or Coda scratch to main. **`reset()` must zero both `k_scratch` and `v_scratch`** (Iter 10 regression). `memory_footprint_bytes()` reports persistent main cache only (scratch is `scratch_memory_bytes()`).
   - `ExactDepthCache` (`mode="exact_depth"`, `needs_commit=False`): `L_prelude + r * L_core + L_coda` slots for fixed-depth parity audits.
 - **`ContinuousDepthBatcher` (`halting.py`)**:
   - Slot-refill scheduler guarantees `padded_core_slots == 0`. Scheduler metadata (`depths`, `req_ids`, `positions`, `slots`, `has_prev`) is mirrored on CPU to avoid per-step GPU syncs.
   - **`halting_probe="coda"` is the locked default** across all serving/eval/benchmark entry points (`"logit_lens"` is opt-in). Under `"coda"`, probe logits are reused directly on exit (no second `_flush_coda` pass or double `commit_exit`).
   - Caches `active_prev_log_p` across loop steps (Iter 15) and skips intermediate probe/KL when `tau == 0.0` or `d < r_min - 1`.
-  - **Ragged `step_idx` contract**: when `step_emb` is enabled or `kv_cache_mode="exact_depth"`, `ContinuousDepthBatcher.run()` passes `eff_step_idx = min(active_depths)` for the active batch rather than per-slot step indices.
-- **`adaptive_halting_step` (`halting.py`)**: Reduces KL via `kl_all[:, -1]` when `seq_len > 1`, calls `kv_cache.commit_exit(position_ids=position_ids)` **without** `slot_indices`, and re-runs `model.run_coda` at the end even after Coda probing during the loop.
+  - **Ragged `step_idx` contract**: when `kv_cache_mode="exact_depth"` and active slots have mixed depths, `ContinuousDepthBatcher.run()` buckets rows by depth and passes each bucket's `step_idx=d_val` (or `active_depths[0]` when uniform). When only `step_emb` is enabled, it passes `active_depths[0]` if uniform or a 1D per-row `torch.tensor(active_depths, device=device, dtype=torch.long)`.
+- **`adaptive_halting_step` (`halting.py`)**: Reduces KL via `kl_all[:, -1]` when `seq_len > 1`, commits per-halted-subset (and remaining unhalted slots at `r_max`) with `layers="core" if use_logit_lens else "all"`, reuses Coda probe logits directly on exit, and only runs final `model.run_coda` + `commit_exit(..., layers="coda")` when `use_logit_lens=True`.
 - **`CDBStreamingEngine` (`serving.py`) & `scripts/serve.py`**:
   - Pre-warms `rope._build_cache(max_seq_len, device)` for `@torch.inference_mode()`. Stops on `{eos_id, <|im_end|>}`. Uses O(N) incremental UTF-8 `pending_ids` buffering and single-sync `top_p`. Prefills prompt tokens one-by-one (`max_active_slots=1`, `sync_cuda=False`) to preserve bit-exact CDB greedy parity.
   - `scripts/serve.py` hardcodes `kv_cache_mode="recycled"` and `halting_probe="coda"`, restricts `--dtype` to `{float32, bfloat16}`, and serializes HTTP requests with a single `threading.Lock()`.
 
 ### Hybrid Muon + AdamW Optimizer (`src/looped_tf/optim.py`)
-- **Parameter routing (`build_optimizer`)**: Strips `_fsdp_wrapped_module.` and `module.` prefixes.
+- **Parameter routing (`build_optimizer`)**: `_clean_param_name` strips `_fsdp_wrapped_module.`, `_orig_mod.`, and `module.` prefixes.
   1. `len(orig_shape) == 2` and clean name contains none of `_ADAMW_ONLY_TOKENS = ("tok_emb", "lm_head", "step_emb")` -> **Muon** (note: this includes 2D projections in `mtp_head` or future probes).
   2. Remaining `len(orig_shape) >= 2` -> **AdamW decay** (`weight_decay`).
   3. Optional 4th group when `core_norm_post_lr_mult != 1.0`: `clean_name.startswith("core.") and clean_name.endswith(".norm_post.weight")` -> **AdamW no-decay** at `lr * core_norm_post_lr_mult`.
@@ -186,13 +186,13 @@ No custom pytest markers are declared; GPU/CUDA/FSDP tests skip at runtime via `
 - **Tokenizer (`looped_50k`)**: Locked special IDs `0..5`: `<|endoftext|>=0`, `<|pad|>=1`, `<|im_start|>=2`, `<|im_end|>=3`, `<|think|>=4`, `<|/think|>=5`; `vocab_size=50304`. In `train_tokenizer.py`, **`ByteLevel(use_regex=False)` is mandatory** after `Split(PRETOKENIZER_PATTERN, behavior="isolated")` so GPT-2's built-in regex does not override `PRETOKENIZER_PATTERN`.
 - **Memmap shards (`data.py`, `prepare_data.py`)**: `dtype="uint16"` enforces `vocab_size <= 65535` (use `uint32` above). `MemmapShardDataset` copies raw `uint16`/`uint32` into one pinned host buffer -> 1× async H2D DMA -> GPU `.to(torch.long)` -> `[:-1]` / `[1:]` views, and serializes `{shard_idx, token_offset, epoch}` for exact rank-sharded resume.
 - **13-gram decontamination (`decontaminate.py`)**: Normalizes text (lowercase + `[\W_]+` -> space), hashes word 13-grams with 64-bit little-endian `blake2b(digest_size=8)`, binary format magic `b"LTFDEC13"` (`arc_challenge`, `hellaswag`, `gsm8k`).
-- **ChatML SFT (`chat_template.py`, `sft_data.py`)**: Formats `<|im_start|>role\ncontent<|im_end|>\n` (optional assistant `thinking` wrapped in `<|think|>\n...\n<|/think|>\n`). Encodes **piece-by-piece** with `WeakKeyDictionary` boundary-token cache so BPE never merges across special tokens; `pack_chat_examples` uses cross-conversation Rayon `encode_batch(encode_chunk_size=64)` separated by masked `<|endoftext|>`. Only assistant body + closing `<|im_end|>` are unmasked (`True`); everything else is `IGNORE_INDEX = -100`. `SFTBatchLoader` fills a contiguous pinned `(2, B, T)` buffer; `load_state_dict` fast-forwards linearly by iterating `batches_emitted * batch_size` packed examples.
+- **ChatML SFT (`chat_template.py`, `sft_data.py`)**: Formats `<|im_start|>role\ncontent<|im_end|>\n` (optional assistant `thinking` wrapped in `<|think|>\n...\n<|/think|>\n`). Encodes **piece-by-piece** with `WeakKeyDictionary` boundary-token cache so BPE never merges across special tokens; `pack_chat_examples` uses cross-conversation Rayon `encode_batch(encode_chunk_size=64)` separated by masked `<|endoftext|>`. Only assistant body + closing `<|im_end|>` are unmasked (`True`); everything else is `IGNORE_INDEX = -100`. `SFTBatchLoader` fills a contiguous pinned `(2, B, T)` buffer; `load_state_dict` fast-forwards linearly using `state.get("examples_consumed", target_batches * self.batch_size)`.
 
 ### Checkpointing & Fault Tolerance (`checkpoint.py`, `telemetry.py`)
 - Resumable checkpoints live in `<output_dir>/checkpoints/step_XXXXXXXX`: staged in `.tmp_step_XXXXXXXX`, swapped with `.old_step_XXXXXXXX` backup + rollback on `os.replace` failure, fsynced files/dirs, atomic `.latest.txt.tmp -> latest.txt` (with corrupt/path-traversal guards). Distributed uses `dcp.save` (`dcp/.metadata`); single-device uses `model_optim.pt`; per-rank `rank_<r>_state.pt` stores RNG + dataloader state.
 - `check_checkpoint_finite()` (`check_finite=True` default) scans local shards (no all-gather) + `all_reduce(MAX)` and raises `NonFiniteCheckpointError` rather than persisting NaN/Inf weights.
 - `PreemptionSignalHandler` traps `SIGTERM` / `SIGUSR1` and synchronizes across ranks via `all_reduce(MAX)`. Through `scripts/launch_hpc.sh`, `SIGTERM`/`SIGUSR1` creates `LOOPED_TF_PREEMPT_FILE` and signals `torchrun` worker PIDs directly with `SIGUSR1` (avoiding `torchrun`'s `USR1` rc=138 kill and hardcoded 30s `SIGKILL` timer; escalation grace period defaults to `PREEMPT_GRACE_SECONDS=300`). Workers finish the current step, save the preemption checkpoint, write `LOOPED_TF_PREEMPT_DONE_FILE` after `dist.barrier()`, and exit `0`; `launch_hpc.sh` preserves exit `0` if `LOOPED_TF_PREEMPT_DONE_FILE` exists (sending `USR1`/`TERM` directly to `torchrun`, bypassing `launch_hpc.sh`, still hits native `torchrun` behavior). `--resume auto` resumes latest valid checkpoint or starts fresh.
-- Normal completion exports `model.safetensors` + `config.json` (plus `tokenizer_spec.json` in `sft.py`); preemption and NaN abort skip slow `FULL_STATE_DICT` offload and never overwrite `model.safetensors`. After 5 consecutive non-finite steps, `scripts/train.py` flushes a `NONFINITE_ABORT` alert, prints `[FATAL]` to stderr, destroys the process group, and raises `RuntimeError` (**exits non-zero, rc=1**).
+- Normal completion exports `model.safetensors` + `config.json` (plus `tokenizer_spec.json` in `sft.py`); preemption and NaN abort skip slow `FULL_STATE_DICT` offload and never overwrite `model.safetensors`. After 5 consecutive non-finite steps, both `scripts/train.py` and `scripts/sft.py` flush a `NONFINITE_ABORT` alert, print `[FATAL]` to stderr, and raise `RuntimeError` (**exiting non-zero, rc=1**; `train.py` also destroys the process group).
 - `TelemetryLogger` writes strict RFC 8259 JSON (`allow_nan=False` + `sanitize_json_value`) to `<output_dir>/metrics.jsonl`, fsyncs `log_alert()`, and swallows `OSError` to avoid crashing training.
 
 ---
@@ -201,7 +201,7 @@ No custom pytest markers are declared; GPU/CUDA/FSDP tests skip at runtime via `
 
 ### Tests (`pytest`)
 ```bash
-# Full suite (128 tests; serialize GPU access on shared dev box)
+# Full suite (171 core + 78 Pass-1 audit = 249 pre-Pass-2 baseline, plus Pass-2 audit suites; serialize GPU access on shared dev box)
 flock /tmp/looped_tf_gpu.lock .venv/bin/pytest -v --tb=short
 
 # CPU-only run (automatically skips CUDA-gated tests)
@@ -290,8 +290,8 @@ NUM_GPUS=1 bash scripts/launch_pilot.sh --config configs/tiny_debug.yaml --outpu
 3. **Gated code dataset in `configs/data_pilot_mix.yaml`**: `bigcode/starcoderdata` is gated on Hugging Face and requires `HF_TOKEN`. For ungated local ablations, substitute `bigcode/the-stack-smol-xl` (`data/python`, `data/c`, `data/rust`).
 4. **Stale param-count comments & older docs**: `configs/pilot_150m.yaml` line 1 comments `~153M`, but actual unique parameter count is **`161,939,584`** (`161.9M`). `configs/prod_1b.yaml` is **`1,103,110,656`** (`1,103.1M`) after aligning `vocab_size` to `50304` (`docs/ABLATION_RESULTS.md` and `docs/REASONING_DEPTH_REPORT.md` cite pre-alignment `1,018.8M` at 32k).
 5. **`scripts/calc_hpc_batch.py` unit label**: Computes memory in binary **GiB** (`1024**3`) but prints the label `GB`.
-6. **`scripts/launch_pilot.sh` signal exit code**: `forward_signal` unconditionally runs `exit 143` on `TERM`/`INT` (and lacks `USR1` trap, `--dry-run`, `--resume auto`, and `TOKENIZERS_PARALLELISM=false`). Prefer `scripts/launch_hpc.sh` for HPC jobs (signals worker PIDs directly with `SIGUSR1`, `PREEMPT_GRACE_SECONDS=300`, preserves exit `0` iff `LOOPED_TF_PREEMPT_DONE_FILE` is written).
-7. **`SFTConfig` lacks `grad_accum` & linear resume skip**: `scripts/sft.py` always runs 1 micro-batch per optimizer step (no `grad_accum`). `SFTBatchLoader.load_state_dict` fast-forwards on resume by iterating `batches_emitted * batch_size` packed examples (CPU time scales linearly with step count).
+6. **`scripts/launch_pilot.sh` feature gap**: Uses `--resume auto`, traps `TERM`/`USR1`/`INT` with `LOOPED_TF_PREEMPT_FILE`/`DONE_FILE` (`PREEMPT_GRACE_SECONDS=300`), and exits `0` on confirmed preemption save, but lacks `--dry-run` and `TOKENIZERS_PARALLELISM=false`. Prefer `scripts/launch_hpc.sh` for HPC jobs.
+7. **`SFTConfig` lacks `grad_accum` & linear resume skip**: `scripts/sft.py` always runs 1 micro-batch per optimizer step (no `grad_accum`). `SFTBatchLoader.load_state_dict` fast-forwards on resume by iterating `state.get("examples_consumed", target_batches * self.batch_size)` packed examples (CPU time scales linearly with step count).
 8. **`scripts/eval_scaling.py` uses synthetic data**: Evaluates on `_make_val_batch` repeating-prefix random token batches, not real validation shards.
 9. **`NonFiniteTracker.check_step(..., is_dist=False)`**: Both `train.py` and `sft.py` pass only the already-reduced `grad_norm` with `is_dist=False`, relying on distributed `clip_grad_norm_` to have synchronized non-finite gradients across ranks. Do not replace `clip_grad_norm_` with a rank-local norm without flipping `is_dist=True`.
 10. **`prepare_data.py` mid-batch `--max-tokens` counters**: `docs_seen` and `docs_dropped_decontam` exclude buffered unflushed docs if `--max-tokens` is hit mid-batch; `dtype=uint16` strictly rejects `vocab_size > 65535`.

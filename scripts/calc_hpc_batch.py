@@ -25,6 +25,7 @@ import torch
 from looped_tf.config import LoopedTransformerConfig, TrainConfig, load_yaml_config
 from looped_tf.model import PreludeCoreCodaLM
 from looped_tf.optim import _clean_param_name, _is_muon_param
+from looped_tf.telemetry import estimate_tbptt_step_flops
 
 _GIB = float(1024**3)
 DEFAULT_TOTAL_DATASET_TOKENS = 2_980_000_271
@@ -84,13 +85,17 @@ def _inspect_param_counts(model_cfg: LoopedTransformerConfig) -> tuple[int, int,
         else:
             adamw_params += p.numel()
     block_params = sum(p.numel() for p in model.core[0].parameters())
-    n_blocks = (
-        model_cfg.prelude_layers
-        + model_cfg.core_layers
-        + model_cfg.coda_layers
-        + (1 if model_cfg.use_mtp else 0)
+    wrapped_block_params = (
+        sum(p.numel() for p in model.prelude.parameters())
+        + sum(p.numel() for p in model.core.parameters())
+        + sum(p.numel() for p in model.coda.parameters())
+        + (
+            sum(p.numel() for p in model.mtp_head.block.parameters())
+            if model.mtp_head is not None
+            else 0
+        )
     )
-    root_params = total_params - n_blocks * block_params
+    root_params = total_params - wrapped_block_params
     return total_params, muon_params, adamw_params, block_params, root_params, largest_2d
 
 
@@ -196,6 +201,29 @@ def estimate_peak_vram(
     )
 
 
+def _estimate_mtp_step_flops(
+    model_cfg: LoopedTransformerConfig,
+    batch_size: int,
+    seq_len: int,
+) -> int:
+    """Analytical forward + backward FLOPs (3x forward) of MTPHead + lm_head on ``seq_len - 1`` tokens."""
+    if not model_cfg.use_mtp or seq_len <= 1:
+        return 0
+    b, t, d = batch_size, seq_len - 1, model_cfg.d_model
+    h_dim = model_cfg.head_dim
+    kv_dim = model_cfg.n_kv_heads * h_dim
+    proj_flops = 2 * b * t * (2 * d) * d
+    block_flops = (
+        2 * b * t * d * (d + 2 * kv_dim)
+        + 2 * b * t * d * d
+        + 4 * b * model_cfg.n_heads * t * t * h_dim
+        + (2 * b * t * d * model_cfg.n_heads if model_cfg.use_gated_attn else 0)
+        + 6 * b * t * d * model_cfg.mlp_hidden_dim
+    )
+    lm_head_flops = 2 * b * t * d * model_cfg.vocab_size
+    return int(3 * (proj_flops + block_flops + lm_head_flops))
+
+
 def _estimate_step_tflops(
     model_cfg: LoopedTransformerConfig,
     *,
@@ -208,15 +236,21 @@ def _estimate_step_tflops(
     with torch.device("meta"):
         model = PreludeCoreCodaLM(model_cfg)
     r = max(1, int(round(model_cfg.r_mean)))
-    k = min(r, model_cfg.k_bptt)
-    fwd_flops = model.estimate_flops(batch_size=micro_batch_size, seq_len=seq_len, num_steps=r)
-    bwd_flops = 2 * model.estimate_flops(batch_size=micro_batch_size, seq_len=seq_len, num_steps=k)
-    aux_flops = (
-        3 * model.estimate_flops(batch_size=micro_batch_size, seq_len=seq_len, num_steps=1)
-        if model_cfg.aux_depth_loss_weight > 0.0
-        else 0
+    has_aux = model_cfg.aux_depth_loss_weight > 0.0 and r > 1
+    micro_flops = estimate_tbptt_step_flops(
+        model=model,
+        batch_size=micro_batch_size,
+        seq_len=seq_len,
+        num_steps=r,
+        k_bptt=model_cfg.k_bptt,
+        has_aux=has_aux,
     )
-    total_flops = (fwd_flops + bwd_flops + aux_flops) * grad_accum * world_size
+    mtp_flops = _estimate_mtp_step_flops(
+        model_cfg,
+        batch_size=micro_batch_size,
+        seq_len=seq_len,
+    )
+    total_flops = (micro_flops + mtp_flops) * grad_accum * world_size
     return float(total_flops) / 1.0e12
 
 

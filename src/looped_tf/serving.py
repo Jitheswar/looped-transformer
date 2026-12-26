@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -51,12 +52,28 @@ def sample_next_token(
     generator: torch.Generator | None = None,
 ) -> int:
     """Sample a single token ID from 1D logits via greedy argmax or temperature/top-p sampling."""
+    if (
+        isinstance(temperature, bool)
+        or not isinstance(temperature, (int, float))
+        or not math.isfinite(temperature)
+        or temperature < 0.0
+    ):
+        raise ValueError(f"temperature must be a finite number >= 0.0, got {temperature!r}")
+    if (
+        isinstance(top_p, bool)
+        or not isinstance(top_p, (int, float))
+        or not math.isfinite(top_p)
+        or not (0.0 <= top_p <= 1.0)
+    ):
+        raise ValueError(f"top_p must be a finite number in [0.0, 1.0], got {top_p!r}")
     if logits.ndim != 1:
         logits = logits.reshape(-1)
-    if temperature <= 0.0:
+    if temperature < 1.0e-6 or top_p <= 0.0:
         return int(logits.argmax(dim=-1).item())
 
-    probs = F.softmax(logits.float() / float(temperature), dim=-1)
+    logits_f = logits.float()
+    shifted = logits_f - logits_f.max(dim=-1, keepdim=True).values
+    probs = F.softmax(shifted / float(temperature), dim=-1)
     if 0.0 < top_p < 1.0:
         sorted_probs, sorted_indices = torch.sort(probs, descending=True, dim=-1)
         cumulative = torch.cumsum(sorted_probs, dim=-1)
@@ -142,10 +159,33 @@ class CDBStreamingEngine:
         kv_cache_mode: str = "recycled",
         halting_probe: str = "coda",
     ) -> None:
-        if r_min < 1 or r_max < r_min:
-            raise ValueError(f"Invalid depth bounds: r_min={r_min}, r_max={r_max}")
-        if tau < 0.0:
-            raise ValueError(f"tau must be >= 0.0, got {tau}")
+        if (
+            isinstance(r_min, bool)
+            or not isinstance(r_min, int)
+            or isinstance(r_max, bool)
+            or not isinstance(r_max, int)
+            or r_min < 1
+            or r_max < r_min
+        ):
+            raise ValueError(f"Invalid depth bounds: r_min={r_min!r}, r_max={r_max!r}")
+        if (
+            isinstance(tau, bool)
+            or not isinstance(tau, (int, float))
+            or not math.isfinite(tau)
+            or tau < 0.0
+        ):
+            raise ValueError(f"tau must be a finite number >= 0.0, got {tau!r}")
+        cache_str = str(kv_cache_mode)
+        if cache_str not in {"recycled", "copy_on_exit", "exact_depth"}:
+            raise ValueError(
+                f"kv_cache_mode must be one of ['copy_on_exit', 'exact_depth', 'recycled'], "
+                f"got {kv_cache_mode!r}"
+            )
+        probe_str = str(halting_probe)
+        if probe_str not in {"coda", "logit_lens"}:
+            raise ValueError(
+                f"halting_probe must be 'coda' or 'logit_lens', got {halting_probe!r}"
+            )
 
         self.model = model
         self.model.eval()
@@ -153,8 +193,8 @@ class CDBStreamingEngine:
         self.tau = float(tau)
         self.r_min = int(r_min)
         self.r_max = int(r_max)
-        self.kv_cache_mode = str(kv_cache_mode)
-        self.halting_probe = str(halting_probe)
+        self.kv_cache_mode = cache_str
+        self.halting_probe = probe_str
 
         first_param = next(self.model.parameters())
         self.device = first_param.device
@@ -232,17 +272,41 @@ class CDBStreamingEngine:
         ``deadline`` is an absolute ``time.perf_counter()`` timestamp; generation (including
         prompt prefill) stops with ``finish_reason="timeout"`` once it has passed.
         """
-        if max_new_tokens < 0:
-            raise ValueError(f"max_new_tokens must be >= 0, got {max_new_tokens}")
+        if isinstance(max_new_tokens, bool) or not isinstance(max_new_tokens, int) or max_new_tokens < 0:
+            raise ValueError(f"max_new_tokens must be an integer >= 0, got {max_new_tokens!r}")
+        if (
+            isinstance(temperature, bool)
+            or not isinstance(temperature, (int, float))
+            or not math.isfinite(temperature)
+            or temperature < 0.0
+        ):
+            raise ValueError(f"temperature must be a finite number >= 0.0, got {temperature!r}")
+        if (
+            isinstance(top_p, bool)
+            or not isinstance(top_p, (int, float))
+            or not math.isfinite(top_p)
+            or not (0.0 <= top_p <= 1.0)
+        ):
+            raise ValueError(f"top_p must be a finite number in [0.0, 1.0], got {top_p!r}")
+        if r_max is not None and (isinstance(r_max, bool) or not isinstance(r_max, int)):
+            raise ValueError(f"r_max must be an integer, got {r_max!r}")
+        if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
+            raise ValueError(f"seed must be an integer, got {seed!r}")
         eff_tau = self.tau if tau is None else float(tau)
-        eff_r_max = self.r_max if r_max is None else int(r_max)
+        eff_r_max = self.r_max if r_max is None else r_max
+        if (tau is not None and isinstance(tau, bool)) or not math.isfinite(eff_tau) or eff_tau < 0.0:
+            raise ValueError(f"tau must be a finite number >= 0.0, got {eff_tau}")
+        if eff_r_max < self.r_min:
+            raise ValueError(f"r_max ({eff_r_max}) must be >= r_min ({self.r_min})")
         eff_stops = self.stop_token_ids if stop_token_ids is None else set(stop_token_ids)
         max_seq_len = int(self.model.config.max_seq_len)
 
         ids = [int(t) for t in prompt_ids]
         if not ids:
             ids = [int(self.tokenizer.eos_id)]
-        if len(ids) >= max_seq_len:
+        if max_seq_len <= 1:
+            ids = ids[-1:]
+        elif len(ids) >= max_seq_len:
             ids = ids[-(max_seq_len - 1) :]
 
         cache = create_kv_cache(
@@ -273,6 +337,7 @@ class CDBStreamingEngine:
         )
 
         pending_ids: list[int] = []
+        pending_depths: list[int] = []
         depths: list[int] = []
         finish_reason = "length"
         if self.device.type == "cuda":
@@ -324,18 +389,29 @@ class CDBStreamingEngine:
                 depths.append(exit_depth)
 
                 pending_ids.append(next_tok)
+                pending_depths.append(exit_depth)
                 chunk_text = self.tokenizer.decode(pending_ids, skip_special_tokens=False)
-                if chunk_text.endswith("\ufffd"):
-                    # Hold incomplete multi-byte UTF-8 sequence until the next token finishes it.
-                    delta_text = ""
-                else:
-                    delta_text = chunk_text
+                if not chunk_text.endswith("\ufffd"):
+                    for p_tok, p_depth in zip(pending_ids[:-1], pending_depths[:-1]):
+                        yield StreamChunk(token_id=p_tok, text="", exit_depth=p_depth)
+                    yield StreamChunk(
+                        token_id=pending_ids[-1], text=chunk_text, exit_depth=pending_depths[-1]
+                    )
                     pending_ids.clear()
-
-                yield StreamChunk(token_id=next_tok, text=delta_text, exit_depth=exit_depth)
+                    pending_depths.clear()
 
                 cur_tok = next_tok
                 cur_pos += 1
+
+            if pending_ids:
+                flushed_text = self.tokenizer.decode(pending_ids, skip_special_tokens=False)
+                for p_tok, p_depth in zip(pending_ids[:-1], pending_depths[:-1]):
+                    yield StreamChunk(token_id=p_tok, text="", exit_depth=p_depth)
+                yield StreamChunk(
+                    token_id=pending_ids[-1], text=flushed_text, exit_depth=pending_depths[-1]
+                )
+                pending_ids.clear()
+                pending_depths.clear()
         finally:
             if self.device.type == "cuda":
                 torch.cuda.synchronize(self.device)

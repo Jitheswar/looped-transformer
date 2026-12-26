@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -47,9 +48,12 @@ def _parse_limit(raw: str | None) -> int | float | None:
         return None
     val = raw.strip()
     try:
-        return int(val)
+        parsed: int | float = int(val)
     except ValueError:
-        return float(val)
+        parsed = float(val)
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise ValueError(f"limit must be a positive finite number, got {raw!r}")
+    return parsed
 
 
 def _pick_primary_metric(task_metrics: dict[str, Any]) -> tuple[str, float | None]:
@@ -145,12 +149,16 @@ def build_run_matrix(
     cdb_taus_raw: str,
     r_max: int,
 ) -> list[SweepRunSpec]:
+    if isinstance(r_max, bool) or not isinstance(r_max, int) or r_max < 1:
+        raise ValueError(f"r_max must be an integer >= 1, got {r_max!r}")
     runs: list[SweepRunSpec] = []
     for item in depths_raw.split(","):
         tok = item.strip()
         if not tok:
             continue
         r = int(tok)
+        if r < 1:
+            raise ValueError(f"depth r must be >= 1, got {r}")
         runs.append(
             SweepRunSpec(
                 label=f"r={r}",
@@ -168,6 +176,8 @@ def build_run_matrix(
             if not tau_str:
                 continue
             tau_val = float(tau_str)
+            if not math.isfinite(tau_val) or tau_val < 0.0:
+                raise ValueError(f"tau must be a finite number >= 0.0, got {tau_str!r}")
             runs.append(
                 SweepRunSpec(
                     label=f"cdb (tau={tau_str})",

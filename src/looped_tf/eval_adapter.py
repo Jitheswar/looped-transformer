@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import time
 from pathlib import Path
 from typing import Any
@@ -117,10 +118,26 @@ def _sample_next_tokens(
     generator: torch.Generator | None = None,
 ) -> Tensor:
     """Select next token IDs `[B]` via greedy argmax or temperature/top-p sampling."""
-    if not do_sample or temperature <= 0.0:
+    if (
+        isinstance(temperature, bool)
+        or not isinstance(temperature, (int, float))
+        or not math.isfinite(temperature)
+        or temperature < 0.0
+    ):
+        raise ValueError(f"temperature must be a finite number >= 0.0, got {temperature!r}")
+    if (
+        isinstance(top_p, bool)
+        or not isinstance(top_p, (int, float))
+        or not math.isfinite(top_p)
+        or not (0.0 <= top_p <= 1.0)
+    ):
+        raise ValueError(f"top_p must be a finite number in [0.0, 1.0], got {top_p!r}")
+    if not do_sample or temperature < 1.0e-6 or top_p <= 0.0:
         return logits.argmax(dim=-1)
 
-    probs = F.softmax(logits.float() / temperature, dim=-1)
+    logits_f = logits.float()
+    shifted = logits_f - logits_f.max(dim=-1, keepdim=True).values
+    probs = F.softmax(shifted / float(temperature), dim=-1)
     if 0.0 < top_p < 1.0:
         sorted_probs, sorted_indices = torch.sort(probs, descending=True, dim=-1)
         cumulative = torch.cumsum(sorted_probs, dim=-1)
@@ -178,6 +195,11 @@ class LoopedTFHarnessLM(LM):
                 f"halting_probe must be one of {sorted(_VALID_HALTING_PROBES)}, got {halting_probe!r}"
             )
 
+        if any(
+            isinstance(v, bool)
+            for v in (num_steps, tau, r_min, r_max, batch_size, max_gen_toks, seed)
+        ):
+            raise ValueError("Numeric LoopedTFHarnessLM arguments must not be booleans")
         self._dtype_name = dtype_str
         self._dtype = _DTYPE_MAP[dtype_str]
         self.halting_mode = halting_str
@@ -190,8 +212,8 @@ class LoopedTFHarnessLM(LM):
         self._max_gen_toks = int(max_gen_toks)
         self._seed = int(seed)
 
-        if self.tau < 0.0:
-            raise ValueError(f"tau must be >= 0.0, got {self.tau}")
+        if not math.isfinite(self.tau) or self.tau < 0.0:
+            raise ValueError(f"tau must be a finite number >= 0.0, got {self.tau}")
         if self.r_min < 1 or self.r_max < self.r_min:
             raise ValueError(f"Invalid depth bounds: r_min={self.r_min}, r_max={self.r_max}")
         if self._batch_size < 1:
@@ -378,7 +400,8 @@ class LoopedTFHarnessLM(LM):
         loop_state = self.model.init_loop_state(e)
 
         len_t = torch.tensor(lengths, device=device, dtype=torch.long)
-        pos_grid = torch.arange(seq_len, device=device, dtype=torch.long).unsqueeze(0)
+        pos_1d = torch.arange(seq_len, device=device, dtype=torch.long)
+        pos_grid = pos_1d.unsqueeze(0)
         valid_mask = pos_grid < len_t.unsqueeze(1)  # [B, T]
         active = valid_mask.clone()
         exit_depths = torch.full((bsz, seq_len), self.r_max, device=device, dtype=torch.long)
@@ -386,12 +409,61 @@ class LoopedTFHarnessLM(LM):
         prev_logits: Tensor | None = None
         steps_executed = 0
 
+        # Use a per-batch RecycledFinalStateCache so once earlier tokens halt, their Core K/V
+        # remain frozen at their exact exit depth (matching `_prefill_cdb_prefix` / CDB).
+        kv_cache = create_kv_cache(
+            config=self.model.config,
+            batch_size=bsz,
+            max_seq_len=max(1, seq_len),
+            device=device,
+            dtype=e.dtype,
+            mode="recycled",
+        )
+        all_slots = torch.arange(bsz, device=device, dtype=torch.long)
+
         for step_idx in range(self.r_max):
             depth = step_idx + 1
             steps_executed = depth
-            s, loop_state = self.model.core_step_stateful(
-                s, e, loop_state=loop_state, step_idx=step_idx
-            )
+            if bool((active == valid_mask).all().item()):
+                s_next, ls_next = self.model.core_step_stateful(
+                    s,
+                    e,
+                    loop_state=loop_state,
+                    step_idx=step_idx,
+                    position_ids=pos_1d,
+                    kv_cache=kv_cache,
+                    cache_slot_indices=all_slots,
+                )
+                active_3d = active.unsqueeze(-1)
+                s = torch.where(active_3d, s_next, final_states)
+                if loop_state is not None and ls_next is not None:
+                    loop_state = torch.where(active_3d, ls_next, loop_state)
+            else:
+                s = s.clone()
+                if loop_state is not None:
+                    loop_state = loop_state.clone()
+                for row in range(bsz):
+                    if not bool(active[row].any().item()):
+                        continue
+                    act_idx = torch.nonzero(active[row], as_tuple=False).squeeze(-1)
+                    slot_t = torch.tensor([row], device=device, dtype=torch.long)
+                    ls_act = (
+                        loop_state[row : row + 1, act_idx, :]
+                        if loop_state is not None
+                        else None
+                    )
+                    s_act, ls_next_row = self.model.core_step_stateful(
+                        s[row : row + 1, act_idx, :],
+                        e[row : row + 1, act_idx, :],
+                        loop_state=ls_act,
+                        step_idx=step_idx,
+                        position_ids=act_idx,
+                        kv_cache=kv_cache,
+                        cache_slot_indices=slot_t,
+                    )
+                    s[row : row + 1, act_idx, :] = s_act
+                    if loop_state is not None and ls_next_row is not None:
+                        loop_state[row : row + 1, act_idx, :] = ls_next_row
             curr_logits = (
                 self.model.run_logit_lens(s)
                 if self.halting_probe == "logit_lens"
@@ -600,44 +672,82 @@ class LoopedTFHarnessLM(LM):
         s = self._init_states_batch(e, [prompt_prefix])
         loop_state = self.model.init_loop_state(e)
 
-        active = torch.ones((1, prefix_len), dtype=torch.bool, device=device)
-        exit_depths = torch.full((1, prefix_len), self.r_max, dtype=torch.long, device=device)
+        active = torch.ones((prefix_len,), dtype=torch.bool, device=device)
+        exit_depths = torch.full((prefix_len,), self.r_max, dtype=torch.long, device=device)
         final_states = s.clone()
         prev_logits: Tensor | None = None
-        steps_executed = 0
+        total_exec = 0
+        cache_needs_commit = bool(getattr(kv_cache, "needs_commit", False))
 
         for step_idx in range(self.r_max):
             depth = step_idx + 1
-            steps_executed = depth
-            s, loop_state = self.model.core_step_stateful(
-                s,
-                e,
-                loop_state=loop_state,
-                step_idx=step_idx,
-                position_ids=pos_1d,
-                kv_cache=kv_cache,
-                cache_slot_indices=slot_t,
-            )
+            act_idx = torch.nonzero(active, as_tuple=False).squeeze(-1)
+            n_act = int(act_idx.shape[0])
+            if n_act == 0:
+                break
+            total_exec += n_act
+            all_act = n_act == prefix_len
+
+            if all_act:
+                s_act, loop_state = self.model.core_step_stateful(
+                    s,
+                    e,
+                    loop_state=loop_state,
+                    step_idx=step_idx,
+                    position_ids=pos_1d,
+                    kv_cache=kv_cache,
+                    cache_slot_indices=slot_t,
+                )
+                s = s_act
+            else:
+                act_pos = pos_1d[act_idx]
+                ls_act = loop_state[:, act_idx, :] if loop_state is not None else None
+                s_act, ls_next = self.model.core_step_stateful(
+                    s[:, act_idx, :],
+                    e[:, act_idx, :],
+                    loop_state=ls_act,
+                    step_idx=step_idx,
+                    position_ids=act_pos,
+                    kv_cache=kv_cache,
+                    cache_slot_indices=slot_t,
+                )
+                s = s.clone()
+                s[:, act_idx, :] = s_act
+                if loop_state is not None and ls_next is not None:
+                    loop_state = loop_state.clone()
+                    loop_state[:, act_idx, :] = ls_next
+
             curr_logits = (
                 self.model.run_logit_lens(s)
                 if self.halting_probe == "logit_lens"
                 else self.model.run_coda(s, position_ids=pos_1d)
             )
-            if prev_logits is not None:
-                kl = compute_step_kl(curr_logits, prev_logits)
-                if depth >= self.r_min:
-                    newly_halted = active & (kl < self.tau)
-                    if newly_halted.any():
-                        final_states[newly_halted] = s[newly_halted]
-                        exit_depths[newly_halted] = depth
-                        active = active & ~newly_halted
+            if depth == self.r_max:
+                newly_halted_local = torch.ones((n_act,), dtype=torch.bool, device=device)
+            elif prev_logits is not None and depth >= self.r_min:
+                kl_act = compute_step_kl(curr_logits[:, act_idx, :], prev_logits[:, act_idx, :])[0]
+                newly_halted_local = kl_act < self.tau
+            else:
+                newly_halted_local = None
+
+            if newly_halted_local is not None and newly_halted_local.any():
+                local_idx = torch.nonzero(newly_halted_local, as_tuple=False).squeeze(-1)
+                halted_pos = act_idx[local_idx]
+                final_states[:, halted_pos, :] = s[:, halted_pos, :]
+                exit_depths[halted_pos] = depth
+                if cache_needs_commit:
+                    scr_arg = None if int(local_idx.shape[0]) == n_act else local_idx
+                    kv_cache.commit_exit(
+                        slot_indices=slot_t,
+                        position_ids=halted_pos,
+                        layers="core",
+                        scratch_indices=scr_arg,
+                    )
+                active[halted_pos] = False
+
             prev_logits = curr_logits
             if not active.any():
                 break
-
-        if active.any():
-            final_states[active] = s[active]
-            exit_depths[active] = self.r_max
 
         self.model.run_coda(
             final_states,
@@ -645,8 +755,9 @@ class LoopedTFHarnessLM(LM):
             kv_cache=kv_cache,
             cache_slot_indices=slot_t,
         )
-        kv_cache.commit_exit(slot_indices=slot_t, position_ids=pos_1d)
-        return prefix_len, float(exit_depths.sum().item()), float(prefix_len * steps_executed)
+        if cache_needs_commit:
+            kv_cache.commit_exit(slot_indices=slot_t, position_ids=pos_1d, layers="coda")
+        return prefix_len, float(exit_depths.sum().item()), float(total_exec)
 
     def _generate_chunk_fixed(
         self,
@@ -717,7 +828,7 @@ class LoopedTFHarnessLM(LM):
             do_sample, temp, top_p = sample_cfg[slot]
             sample_gen = (
                 self._make_item_generator(prompt, position=p_len + 1_000_000)
-                if do_sample and temp > 0.0
+                if do_sample and temp >= 1.0e-6 and top_p > 0.0
                 else None
             )
             next_tok = int(
@@ -812,7 +923,7 @@ class LoopedTFHarnessLM(LM):
                     self._make_item_generator(
                         prompts[slot] + gen_ids[slot], position=cur_pos[slot] + 1_000_000
                     )
-                    if do_sample and temp > 0.0
+                    if do_sample and temp >= 1.0e-6 and top_p > 0.0
                     else None
                 )
                 next_tok = int(
@@ -898,7 +1009,6 @@ class LoopedTFHarnessLM(LM):
                 total_depth_steps += p_depth
                 total_exec_steps += p_exec
 
-        d_model = self.model.config.d_model
         while True:
             active_slots = [i for i in range(bsz) if not finished[i]]
             if not active_slots:
@@ -907,31 +1017,15 @@ class LoopedTFHarnessLM(LM):
             step_reqs: list[CDBRequest] = []
             for j, slot in enumerate(active_slots):
                 hist = prompts[slot] + gen_ids[slot]
-                # Compute per-item initial noise matched to token embedding RMS, independent of batch.
-                tok_emb = self.model.tok_emb(
-                    torch.tensor([[cur_tok[slot]]], dtype=torch.long, device=self._device)
-                )
-                rms = (
-                    tok_emb.detach()
-                    .float()
-                    .pow(2)
-                    .mean(dim=-1, keepdim=True)
-                    .sqrt()
-                    .clamp(min=1.0e-6)
-                    .to(dtype=self._dtype)
-                )
+                # Seed per-item generator so ContinuousDepthBatcher scales s_0 from post-Prelude e RMS.
                 row_gen = self._make_item_generator(hist, position=cur_pos[slot])
-                s0 = (
-                    torch.randn((1, 1, d_model), generator=row_gen, device=self._device, dtype=self._dtype)
-                    * (rms * self.model.config.init_state_scale)
-                ).squeeze(0)
                 step_reqs.append(
                     CDBRequest(
                         request_id=j,
                         token_id=cur_tok[slot],
                         position=cur_pos[slot],
-                        init_state=s0,
                         cache_slot=slot,
+                        init_generator=row_gen,
                     )
                 )
             cdb_res = batcher.run(step_reqs, sync_cuda=False, kv_cache=cache)
@@ -945,7 +1039,7 @@ class LoopedTFHarnessLM(LM):
                     self._make_item_generator(
                         prompts[slot] + gen_ids[slot], position=cur_pos[slot] + 1_000_000
                     )
-                    if do_sample and temp > 0.0
+                    if do_sample and temp >= 1.0e-6 and top_p > 0.0
                     else None
                 )
                 next_tok = int(
@@ -1005,18 +1099,42 @@ class LoopedTFHarnessLM(LM):
                 context = str(req.args[0])
                 gen_kwargs = dict(req.args[1]) if len(req.args) > 1 and req.args[1] else {}
                 stops = _parse_until(gen_kwargs.get("until"))
-                max_new = int(gen_kwargs.get("max_gen_toks", self._max_gen_toks))
+                raw_max_new = gen_kwargs.get("max_gen_toks")
+                if isinstance(raw_max_new, bool):
+                    raise ValueError(f"max_gen_toks must be an integer, got {raw_max_new!r}")
+                max_new = int(self._max_gen_toks if raw_max_new is None else raw_max_new)
                 max_new = max(1, min(max_new, self.max_length))
-                do_sample = bool(gen_kwargs.get("do_sample", False))
-                temperature = float(gen_kwargs.get("temperature", 0.0 if not do_sample else 1.0))
-                top_p = float(gen_kwargs.get("top_p", 1.0))
-                if temperature > 0.0 and "do_sample" not in gen_kwargs:
+                raw_do_sample = gen_kwargs.get("do_sample")
+                do_sample = False if raw_do_sample is None else bool(raw_do_sample)
+                raw_temp = gen_kwargs.get("temperature")
+                if isinstance(raw_temp, bool):
+                    raise ValueError(f"temperature must be a finite number >= 0.0, got {raw_temp!r}")
+                temperature = float(
+                    (0.0 if not do_sample else 1.0) if raw_temp is None else raw_temp
+                )
+                raw_top_p = gen_kwargs.get("top_p")
+                if isinstance(raw_top_p, bool):
+                    raise ValueError(
+                        f"top_p must be a finite number in [0.0, 1.0], got {raw_top_p!r}"
+                    )
+                top_p = float(1.0 if raw_top_p is None else raw_top_p)
+                if not math.isfinite(temperature) or temperature < 0.0:
+                    raise ValueError(
+                        f"temperature must be a finite number >= 0.0, got {temperature!r}"
+                    )
+                if not math.isfinite(top_p) or not (0.0 <= top_p <= 1.0):
+                    raise ValueError(
+                        f"top_p must be a finite number in [0.0, 1.0], got {top_p!r}"
+                    )
+                if temperature > 0.0 and raw_do_sample is None:
                     do_sample = True
 
                 prompt_ids = self._tokenizer.encode(context)
                 if not prompt_ids:
                     prompt_ids = [self.eot_token_id]
-                if len(prompt_ids) >= self.max_length:
+                if self.max_length <= 1:
+                    prompt_ids = prompt_ids[-1:]
+                elif len(prompt_ids) >= self.max_length:
                     prompt_ids = prompt_ids[-(self.max_length - 1) :]
 
                 prompts.append(prompt_ids)

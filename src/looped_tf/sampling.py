@@ -45,7 +45,9 @@ def _resolve_broadcast_device(
     backend = dist.get_backend(process_group)
     if backend == "nccl":
         if device is not None:
-            return torch.device(device)
+            resolved = torch.device(device)
+            if resolved.type == "cuda":
+                return resolved
         return torch.device("cuda", torch.cuda.current_device())
     return torch.device("cpu")
 
@@ -69,8 +71,6 @@ def _sample_one_on_rank0(
         if high > low:
             gen_device = generator.device if generator is not None else torch.device("cpu")
             aux_idx = int(torch.randint(low, high, (), generator=generator, device=gen_device).item())
-        else:
-            aux_idx = low
     return r, aux_idx
 
 
@@ -100,7 +100,8 @@ def sample_depths_distributed(
     if is_dist:
         bcast_device = _resolve_broadcast_device(device, process_group)
         payload = torch.tensor(pairs, dtype=torch.int64, device=bcast_device)
-        dist.broadcast(payload, src=0, group=process_group)
+        src_rank = dist.get_global_rank(process_group, 0) if process_group is not None else 0
+        dist.broadcast(payload, src=src_rank, group=process_group)
         pairs = [(int(r), int(a)) for r, a in payload.tolist()]  # single host sync
 
     return [(r, (None if a < 0 else a)) for r, a in pairs]

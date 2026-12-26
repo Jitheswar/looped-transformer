@@ -89,20 +89,26 @@ def _extract_benchmark_items(row: dict[str, Any], benchmark: str | None = None) 
 
     question = str(row.get("question") or "").strip()
     choices = row.get("choices")
-    if benchmark == "arc_challenge" or (question and isinstance(choices, dict)):
+    raw_choices: list[Any] | None = None
+    if isinstance(choices, dict):
+        maybe_texts = choices.get("text")
+        if isinstance(maybe_texts, list):
+            raw_choices = maybe_texts
+    elif isinstance(choices, list):
+        raw_choices = choices
+    choice_texts: list[str] = []
+    if raw_choices:
+        for ch in raw_choices:
+            if isinstance(ch, str) and ch.strip():
+                choice_texts.append(ch.strip())
+            elif isinstance(ch, dict) and isinstance(ch.get("text"), str) and ch["text"].strip():
+                choice_texts.append(ch["text"].strip())
+    if benchmark == "arc_challenge" or (question and choice_texts):
         _add(question)
-        raw_choices: Any = None
-        if isinstance(choices, dict):
-            raw_choices = choices.get("text")
-        elif isinstance(choices, list):
-            raw_choices = choices
-        if isinstance(raw_choices, list):
-            for ch in raw_choices:
-                if isinstance(ch, str) and ch.strip():
-                    ch_s = ch.strip()
-                    _add(ch_s, allow_short=False)
-                    if question:
-                        _add(f"{question} {ch_s}")
+        for ch_s in choice_texts:
+            _add(ch_s, allow_short=False)
+            if question:
+                _add(f"{question} {ch_s}")
         return items
 
     ctx = str(row.get("ctx") or "").strip()
@@ -154,10 +160,11 @@ class DecontaminationIndex:
         short_prefixes: set[str] | None = None,
         config: dict[str, Any] | None = None,
         config_hash: str | None = None,
+        format_version: int = INDEX_FORMAT_VERSION,
     ) -> None:
-        if n < 1:
+        if isinstance(n, bool) or not isinstance(n, int) or n < 1:
             raise ValueError(f"n must be >= 1, got {n}")
-        if min_short_words < 2:
+        if isinstance(min_short_words, bool) or not isinstance(min_short_words, int) or min_short_words < 2:
             raise ValueError(f"min_short_words must be >= 2, got {min_short_words}")
         self.hashes: set[int] = set() if hashes is None else hashes
         self.n: int = int(n)
@@ -165,11 +172,17 @@ class DecontaminationIndex:
         self.min_short_words: int = int(min_short_words)
         # Whole-item hashes for items with min_short_words <= words < n.
         self.short_hashes: set[int] = set() if short_hashes is None else short_hashes
-        self.short_lengths: set[int] = set() if short_lengths is None else short_lengths
+        self.short_lengths: set[int] = set() if short_lengths is None else set(short_lengths)
+        for length in self.short_lengths:
+            if isinstance(length, bool) or not isinstance(length, int) or length < 2:
+                raise ValueError(
+                    f"short_lengths elements must be integers >= 2, got {length!r}"
+                )
         # First-two-word prefixes of short items: cheap prefilter before hashing windows.
         self.short_prefixes: set[str] = set() if short_prefixes is None else short_prefixes
         self.config: dict[str, Any] | None = config
         self.config_hash: str | None = config_hash
+        self.format_version: int = int(format_version)
         self._short_lengths_sorted: list[int] = sorted(self.short_lengths)
 
     def __len__(self) -> int:
@@ -224,7 +237,7 @@ class DecontaminationIndex:
             for i in range(limit):
                 if _hash_ngram(words, i, n) in hashes:
                     return True
-        if self.short_hashes and nw >= self._short_lengths_sorted[0]:
+        if self.short_hashes and self._short_lengths_sorted and nw >= self._short_lengths_sorted[0]:
             return self._matches_short_item(words)
         return False
 
@@ -340,7 +353,7 @@ class DecontaminationIndex:
             )
         arr = np.frombuffer(raw, dtype="<u8", count=count)
         # Legacy v1 file: no short items and no config fingerprint (cannot be validated).
-        return cls(hashes=set(arr.tolist()), n=int(n), sources=[str(in_path)])
+        return cls(hashes=set(arr.tolist()), n=int(n), sources=[str(in_path)], format_version=1)
 
 
 class DecontaminationCacheMismatch(ValueError):
@@ -359,7 +372,7 @@ def _index_local_file(index: DecontaminationIndex, path: Path) -> None:
     name_lower = path.name.lower()
     bench_hint = _infer_benchmark_name(path)
     if name_lower.endswith(".jsonl") or name_lower.endswith(".jsonl.gz"):
-        opener = gzip.open if path.suffix == ".gz" else open
+        opener = gzip.open if path.suffix.lower() == ".gz" else open
         with opener(path, "rt", encoding="utf-8", errors="ignore") as f:
             for line in f:
                 line = line.strip()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import os
 import socket
 
@@ -9,6 +10,7 @@ import pytest
 import torch
 import torch._dynamo
 import torch.distributed as dist
+import torch.multiprocessing as mp
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.distributed.fsdp import MixedPrecision
 from torch.distributed.fsdp.wrap import ModuleWrapPolicy
@@ -153,14 +155,10 @@ def test_compile_vs_eager_bf16_parity() -> None:
     )
 
 
-def test_compile_with_fsdp_module_wrap_policy() -> None:
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA required for FSDP + compile test")
-
-    port = _find_free_port()
+def _fsdp_compile_worker(rank: int, world_size: int, port: int) -> None:
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(backend="gloo", rank=0, world_size=1)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
     try:
         device = torch.device("cuda", 0)
         torch.cuda.set_device(device)
@@ -174,7 +172,7 @@ def test_compile_with_fsdp_module_wrap_policy() -> None:
             mixed_precision=MixedPrecision(
                 param_dtype=torch.bfloat16,
                 reduce_dtype=torch.bfloat16,
-                buffer_dtype=torch.bfloat16,
+                buffer_dtype=torch.float32,
             ),
             device_id=device,
             use_orig_params=True,
@@ -183,7 +181,12 @@ def test_compile_with_fsdp_module_wrap_policy() -> None:
         x = torch.randint(0, cfg.vocab_size, (2, 16), device=device)
         y = torch.randint(0, cfg.vocab_size, (2, 16), device=device)
 
-        for r in [4, 8, 2]:
+        torch._dynamo.reset()
+        torch._dynamo.utils.counters.clear()
+
+        for i, r in enumerate([4, 8, 2]):
+            if i == 1:
+                torch._dynamo.utils.counters.clear()
             opt.zero_grad(set_to_none=True)
             aux_idx = (r - 1) if r > 1 else None
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
@@ -195,5 +198,22 @@ def test_compile_with_fsdp_module_wrap_policy() -> None:
             grad_norm = fsdp.clip_grad_norm_(1.0)
             assert torch.isfinite(grad_norm)
             opt.step()
+
+        recompiles = sum(torch._dynamo.utils.counters["recompiles"].values())
+        assert recompiles == 0, (
+            f"Unexpected FSDP+compile recompiles on rank {rank}: "
+            f"{dict(torch._dynamo.utils.counters['recompiles'])}"
+        )
+        dist.barrier()
     finally:
+        gc.collect()
         dist.destroy_process_group()
+        gc.collect()
+
+
+def test_compile_with_fsdp_module_wrap_policy() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for FSDP + compile test")
+
+    port = _find_free_port()
+    mp.spawn(_fsdp_compile_worker, args=(2, port), nprocs=2, join=True)

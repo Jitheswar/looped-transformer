@@ -5,9 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import os
+import pickletools
 import random
 import shutil
 import signal
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +30,7 @@ from torch.distributed.checkpoint.state_dict import (
     set_model_state_dict,
     set_state_dict,
 )
-from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+from torch.distributed.fsdp import FullyShardedDataParallel as FSDP, StateDictType
 import torch.nn as nn
 
 _LATEST_FILE = "latest.txt"
@@ -690,12 +692,73 @@ def _is_valid_checkpoint_dir(path: Path) -> bool:
     try:
         if not trainer_state.is_file() or trainer_state.stat().st_size <= 0:
             return False
-        dcp_meta = path / "dcp" / ".metadata"
-        if (path / "dcp").is_dir() and dcp_meta.is_file() and dcp_meta.stat().st_size > 0:
+        if not zipfile.is_zipfile(trainer_state):
+            return False
+        ts = torch.load(trainer_state, map_location="cpu", weights_only=True)
+        if not isinstance(ts, dict) or "step" not in ts or "backend" not in ts:
+            return False
+        raw_step = ts["step"]
+        if isinstance(raw_step, bool) or not isinstance(raw_step, int) or raw_step < 0:
+            return False
+        for rank_state in sorted(path.glob("rank_*_state.pt")):
+            suffix = rank_state.name[len("rank_") : -len("_state.pt")]
+            if not (suffix.isascii() and suffix.isdigit()):
+                continue
+            if not rank_state.is_file() or rank_state.stat().st_size <= 0:
+                return False
+            if not zipfile.is_zipfile(rank_state):
+                return False
+            rank_payload = torch.load(rank_state, map_location="cpu", weights_only=True)
+            if not isinstance(rank_payload, dict):
+                return False
+        backend = str(ts["backend"])
+        if backend == "dcp":
+            dcp_dir = path / "dcp"
+            dcp_meta = dcp_dir / ".metadata"
+            if not dcp_dir.is_dir() or not dcp_meta.is_file() or dcp_meta.stat().st_size <= 0:
+                return False
+            meta = dcp.FileSystemReader(str(dcp_dir)).read_metadata()
+            storage_data = getattr(meta, "storage_data", None)
+            if isinstance(storage_data, dict) and storage_data:
+                req_sizes: dict[str, int] = {}
+                for info in storage_data.values():
+                    rel = getattr(info, "relative_path", None)
+                    if not isinstance(rel, str) or not rel:
+                        return False
+                    end_off = int(getattr(info, "offset", 0)) + int(getattr(info, "length", 0))
+                    if end_off > req_sizes.get(rel, 0):
+                        req_sizes[rel] = end_off
+                for rel, min_size in req_sizes.items():
+                    shard_path = dcp_dir / rel
+                    if not shard_path.is_file():
+                        return False
+                    st_size = shard_path.stat().st_size
+                    if st_size <= 0 or st_size < min_size:
+                        return False
+                return True
+            distcp_files = [
+                p for p in dcp_dir.glob("*.distcp") if p.is_file() and p.stat().st_size > 0
+            ]
+            return bool(distcp_files)
+        if backend == "torch":
+            model_optim = path / "model_optim.pt"
+            if not model_optim.is_file() or model_optim.stat().st_size <= 0:
+                return False
+            if not zipfile.is_zipfile(model_optim):
+                return False
+            with zipfile.ZipFile(model_optim, "r") as zf:
+                names = zf.namelist()
+                data_pkls = [n for n in names if n == "data.pkl" or n.endswith("/data.pkl")]
+                versions = [n for n in names if n == "version" or n.endswith("/version")]
+                if not data_pkls or not versions:
+                    return False
+                if zf.testzip() is not None:
+                    return False
+                for _ in pickletools.genops(zf.read(data_pkls[0])):
+                    pass
             return True
-        model_optim = path / "model_optim.pt"
-        return model_optim.is_file() and model_optim.stat().st_size > 0
-    except OSError:
+        return False
+    except Exception:
         return False
 
 
@@ -862,6 +925,9 @@ def save_training_checkpoint(
                 },
                 tmp_dir / "model_optim.pt",
             )
+            optim_param_groups = _serialize_optim_param_groups(
+                optimizer, _collect_param_shard_info(model)
+            )
             backend = "torch"
 
         # Per-rank RNG & dataloader cursor state so depth/data streams resume deterministically.
@@ -884,6 +950,8 @@ def save_training_checkpoint(
             if optim_format is not None:
                 trainer_state["optim_format"] = optim_format
                 trainer_state["optim_schema"] = optim_schema
+                trainer_state["optim_param_groups"] = optim_param_groups
+            elif optim_param_groups is not None:
                 trainer_state["optim_param_groups"] = optim_param_groups
             _atomic_torch_save(trainer_state, tmp_dir / "trainer_state.pt")
             _write_text_fsynced(
@@ -946,6 +1014,126 @@ def save_training_checkpoint(
     return ckpt_dir
 
 
+def _load_torch_checkpoint(
+    payload: dict[str, Any],
+    trainer_state: dict[str, Any],
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+) -> None:
+    """Load a single-device ``backend='torch'`` checkpoint into single-device, DDP, or FSDP."""
+    src_msd = {_clean_fqn(k): v for k, v in payload["model"].items()}
+    has_fsdp = isinstance(model, FSDP) or any(isinstance(m, FSDP) for m in model.modules())
+    if has_fsdp:
+        with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT):
+            model.load_state_dict(src_msd, strict=True)
+    else:
+        clean_to_raw = {_clean_fqn(k): k for k in model.state_dict()}
+        remapped = {clean_to_raw.get(k, k): v for k, v in src_msd.items()}
+        model.load_state_dict(remapped, strict=True)
+
+    src_osd = payload["optimizer"]
+    param_specs = _collect_param_shard_info(model)
+    has_sharded = any(s.is_sharded for s in param_specs.values())
+    if not has_sharded:
+        optimizer.load_state_dict(src_osd)
+        shard_cache = getattr(optimizer, "_shard_lens_cache", None)
+        if isinstance(shard_cache, dict):
+            shard_cache.clear()
+        return
+
+    src_groups = src_osd.get("param_groups", [])
+    src_state = src_osd.get("state", {})
+    if len(src_groups) != len(optimizer.param_groups):
+        raise ValueError(
+            f"Optimizer param_groups mismatch: checkpoint has {len(src_groups)}, "
+            f"model has {len(optimizer.param_groups)}"
+        )
+
+    fqn_to_src_pid: dict[str, int] = {}
+    saved_meta_groups = trainer_state.get("optim_param_groups")
+    if isinstance(saved_meta_groups, list) and len(saved_meta_groups) == len(src_groups):
+        for mg, sg in zip(saved_meta_groups, src_groups):
+            fqns = mg.get("param_fqns") if isinstance(mg, dict) else None
+            pids = sg.get("params", []) if isinstance(sg, dict) else []
+            if isinstance(fqns, list) and len(fqns) == len(pids):
+                for fqn, pid in zip(fqns, pids):
+                    fqn_to_src_pid[str(fqn)] = pid
+
+    sharded_state: dict[int, dict[str, Any]] = {}
+    sharded_groups: list[dict[str, Any]] = []
+    next_pid = 0
+    for dst_group, src_group in zip(optimizer.param_groups, src_groups):
+        dst_params = dst_group["params"]
+        src_pids = src_group.get("params", [])
+        if len(src_pids) != len(dst_params):
+            raise ValueError(
+                f"Optimizer param group size mismatch: checkpoint has {len(src_pids)}, "
+                f"model has {len(dst_params)}"
+            )
+        new_group = {k: v for k, v in src_group.items() if k != "params"}
+        if "orig_shapes" in dst_group:
+            new_group["orig_shapes"] = list(dst_group["orig_shapes"])
+        new_pids: list[int] = []
+        for idx, p in enumerate(dst_params):
+            new_pid = next_pid
+            next_pid += 1
+            new_pids.append(new_pid)
+            spec = param_specs.get(p)
+            if spec is not None and spec.fqn in fqn_to_src_pid:
+                src_pid = fqn_to_src_pid[spec.fqn]
+            else:
+                src_pid = src_pids[idx]
+            p_src_state = src_state.get(src_pid)
+            if not p_src_state:
+                continue
+            if spec is not None and spec.is_sharded and not spec.in_shard:
+                continue
+            new_p_state: dict[str, Any] = {}
+            for sk, val in p_src_state.items():
+                if torch.is_tensor(val):
+                    if val.ndim == 0:
+                        new_p_state[sk] = val.clone()
+                    elif spec is not None and spec.is_sharded and int(val.numel()) == spec.orig_numel:
+                        shard_1d = val.detach().reshape(-1)[
+                            spec.start_idx : spec.start_idx + spec.numel_in_shard
+                        ]
+                        new_p_state[sk] = shard_1d.clone().view_as(p)
+                    else:
+                        new_p_state[sk] = val.clone()
+                else:
+                    new_p_state[sk] = val
+            sharded_state[new_pid] = new_p_state
+        new_group["params"] = new_pids
+        sharded_groups.append(new_group)
+
+    optimizer.load_state_dict({"state": sharded_state, "param_groups": sharded_groups})
+    shard_cache = getattr(optimizer, "_shard_lens_cache", None)
+    if isinstance(shard_cache, dict):
+        shard_cache.clear()
+
+
+def _sync_scheduler_lr(optimizer: torch.optim.Optimizer, scheduler: Any) -> None:
+    """Recompute current param-group LRs from a loaded scheduler at ``last_epoch``."""
+    recomputed_lrs: list[float] | None = None
+    if isinstance(scheduler, torch.optim.lr_scheduler.LambdaLR):
+        prev_flag = getattr(scheduler, "_get_lr_called_within_step", None)
+        try:
+            if prev_flag is not None:
+                scheduler._get_lr_called_within_step = True
+            recomputed_lrs = [float(lr) for lr in scheduler.get_lr()]
+        finally:
+            if prev_flag is not None:
+                scheduler._get_lr_called_within_step = prev_flag
+    elif hasattr(scheduler, "_get_closed_form_lr"):
+        recomputed_lrs = [float(lr) for lr in scheduler._get_closed_form_lr()]
+    if recomputed_lrs is None or len(recomputed_lrs) != len(optimizer.param_groups):
+        return
+    for group, lr in zip(optimizer.param_groups, recomputed_lrs):
+        group["lr"] = lr
+    if hasattr(scheduler, "_last_lr"):
+        scheduler._last_lr = list(recomputed_lrs)
+
+
 def load_training_checkpoint(
     checkpoint_path: str | Path,
     model: nn.Module,
@@ -987,8 +1175,7 @@ def load_training_checkpoint(
             )
     elif backend == "torch":
         payload = torch.load(ckpt_dir / "model_optim.pt", map_location="cpu", weights_only=True)
-        model.load_state_dict(payload["model"], strict=True)
-        optimizer.load_state_dict(payload["optimizer"])
+        _load_torch_checkpoint(payload, trainer_state, model, optimizer)
     else:
         raise RuntimeError(
             f"Checkpoint backend {backend!r} is incompatible with current distributed state (is_dist={is_dist})"
@@ -996,6 +1183,7 @@ def load_training_checkpoint(
 
     if scheduler is not None and trainer_state.get("scheduler") is not None:
         scheduler.load_state_dict(trainer_state["scheduler"])
+        _sync_scheduler_lr(optimizer, scheduler)
 
     rank_file = ckpt_dir / f"rank_{rank}_state.pt"
     if not rank_file.is_file():
@@ -1030,7 +1218,10 @@ class PreemptionSignalHandler:
         if hasattr(signal, "SIGUSR1"):
             sigs.append(signal.SIGUSR1)
         for sig in sigs:
-            self._prev_handlers[sig] = signal.getsignal(sig)
+            prev = signal.getsignal(sig)
+            if prev == signal.SIG_IGN:
+                continue
+            self._prev_handlers[sig] = prev
             signal.signal(sig, self._handle_signal)
         return self
 
@@ -1041,6 +1232,12 @@ class PreemptionSignalHandler:
 
     def check_preempted(self, is_dist: bool = False, device: torch.device | str = "cpu") -> bool:
         """Return True across all ranks if any rank received a preemption signal."""
+        if not self.preempted:
+            preempt_file = os.environ.get("LOOPED_TF_PREEMPT_FILE")
+            if preempt_file and os.path.exists(preempt_file):
+                self.preempted = True
+                if self.received_signal is None and hasattr(signal, "SIGUSR1"):
+                    self.received_signal = int(signal.SIGUSR1)
         local_flag = 1 if self.preempted else 0
         if is_dist and dist.is_available() and dist.is_initialized():
             comm_dev = torch.device("cpu") if dist.get_backend() == "gloo" else torch.device(device)

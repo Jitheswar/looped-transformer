@@ -48,7 +48,7 @@ class StateLoopCell(nn.Module):
 
         # Selective decay update in float32 for numerical stability across deep loops.
         delta = F.softplus(self.delta_proj(u).float())
-        lam = torch.exp(self.a_log.float()).clamp(min=1.0e-4, max=50.0)
+        lam = torch.exp(self.a_log.float().clamp(min=math.log(1.0e-4), max=math.log(50.0)))
         decay = torch.exp(-lam * delta)
         s_next_f = decay * s_mem.float() + (1.0 - decay) * p.float()
         s_next = s_next_f.to(dtype=h.dtype)

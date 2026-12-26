@@ -8,6 +8,7 @@ to stream generated tokens alongside their live exit depth ``r_t`` and running `
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import math
 import sys
@@ -293,11 +294,24 @@ def create_http_server(
     for at most ``queue_timeout_s`` (HTTP 429 when the queue is full, 503 on wait timeout), and a
     running request is cut off after ``request_timeout_s``. ``/health`` never takes the lock.
     """
-    token_limit = int(max_tokens_limit) if max_tokens_limit is not None else int(
-        engine.model.config.max_seq_len
-    )
-    if token_limit < 1:
-        raise ValueError(f"max_tokens_limit must be >= 1, got {max_tokens_limit}")
+    if not _is_int(default_max_new_tokens) or default_max_new_tokens < 1:
+        raise ValueError(
+            f"default_max_new_tokens must be an integer >= 1, got {default_max_new_tokens!r}"
+        )
+    if not _is_number(default_temperature) or not (0.0 <= default_temperature <= MAX_TEMPERATURE):
+        raise ValueError(
+            f"default_temperature must be a finite number in [0, {MAX_TEMPERATURE:g}], got {default_temperature!r}"
+        )
+    if not _is_number(default_top_p) or not (0.0 <= default_top_p <= 1.0):
+        raise ValueError(
+            f"default_top_p must be a finite number in [0, 1], got {default_top_p!r}"
+        )
+    if max_tokens_limit is not None:
+        if not _is_int(max_tokens_limit) or max_tokens_limit < 1:
+            raise ValueError(f"max_tokens_limit must be an integer >= 1, got {max_tokens_limit!r}")
+        token_limit = int(max_tokens_limit)
+    else:
+        token_limit = int(engine.model.config.max_seq_len)
     if not _is_int(max_queue) or max_queue < 0:
         raise ValueError(f"max_queue must be an integer >= 0, got {max_queue!r}")
     if not _is_number(queue_timeout_s) or queue_timeout_s < 0:
@@ -324,8 +338,55 @@ def create_http_server(
             waiting -= 1
         return "ok" if got else "timeout"
 
+    class _DeadlineRaw(io.RawIOBase):
+        """Raw stream wrapper enforcing a shared monotonic deadline on header reads."""
+
+        def __init__(self, raw: Any, conn: Any) -> None:
+            self._raw = raw
+            self._conn = conn
+            self.deadline: float | None = None
+
+        def readable(self) -> bool:
+            return True
+
+        def readinto(self, b: Any) -> int:
+            if self.deadline is not None:
+                remaining = self.deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise TimeoutError("Timed out reading HTTP request headers")
+                self._conn.settimeout(remaining)
+            return int(self._raw.readinto(b))
+
+        def close(self) -> None:
+            try:
+                self._raw.close()
+            finally:
+                super().close()
+
     class _ChatHandler(BaseHTTPRequestHandler):
         timeout = socket_timeout_s
+
+        def setup(self) -> None:
+            super().setup()
+            self._rfile_raw = _DeadlineRaw(self.rfile.detach(), self.connection)
+            self.rfile = io.BufferedReader(self._rfile_raw)
+
+        def handle_one_request(self) -> None:
+            self._rfile_raw.deadline = time.monotonic() + float(socket_timeout_s)
+            try:
+                super().handle_one_request()
+            finally:
+                self._rfile_raw.deadline = None
+
+        def parse_request(self) -> bool:
+            try:
+                return super().parse_request()
+            finally:
+                self._rfile_raw.deadline = None
+                try:
+                    self.connection.settimeout(float(socket_timeout_s))
+                except OSError:
+                    pass
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             del format, args
@@ -356,44 +417,80 @@ def create_http_server(
             if self.path.split("?", 1)[0].rstrip("/") == "/health":
                 with state_lock:
                     queued = waiting
-                self._send_json(
-                    200,
-                    {
-                        "status": "ok",
-                        "halting_probe": engine.halting_probe,
-                        "kv_cache_mode": engine.kv_cache_mode,
-                        "tau": engine.tau,
-                        "r_min": engine.r_min,
-                        "r_max": engine.r_max,
-                        "busy": gen_lock.locked(),
-                        "queued": queued,
-                        "max_queue": max_queue,
-                    },
-                )
+                try:
+                    self._send_json(
+                        200,
+                        {
+                            "status": "ok",
+                            "halting_probe": engine.halting_probe,
+                            "kv_cache_mode": engine.kv_cache_mode,
+                            "tau": engine.tau,
+                            "r_min": engine.r_min,
+                            "r_max": engine.r_max,
+                            "busy": gen_lock.locked(),
+                            "queued": queued,
+                            "max_queue": max_queue,
+                        },
+                    )
+                except OSError:
+                    self.close_connection = True
                 return
-            self._send_error_json(404, f"Unknown path: {self.path}", "not_found")
+            try:
+                self._send_error_json(404, f"Unknown path: {self.path}", "not_found")
+            except OSError:
+                self.close_connection = True
 
         def _read_json_body(self) -> Any:
-            if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
-                raise RequestError("Transfer-Encoding: chunked is not supported; send Content-Length")
-            raw_len = self.headers.get("Content-Length")
-            if raw_len is None:
+            te_headers = self.headers.get_all("Transfer-Encoding") or []
+            if te_headers:
+                raise RequestError("Transfer-Encoding is not supported; send Content-Length")
+            cl_headers = self.headers.get_all("Content-Length") or []
+            if not cl_headers:
                 raise RequestError("Content-Length header is required")
-            try:
-                content_len = int(raw_len.strip())
-            except ValueError:
-                raise RequestError(f"Invalid Content-Length: {raw_len!r}") from None
-            if content_len < 0:
+            if len(cl_headers) > 1:
+                raise RequestError("Duplicate Content-Length headers are not allowed")
+            raw_len = cl_headers[0]
+            stripped_len = raw_len.strip(" \t")
+            if not stripped_len or not stripped_len.isascii() or not stripped_len.isdigit():
                 raise RequestError(f"Invalid Content-Length: {raw_len!r}")
+            if len(stripped_len) > 18:
+                if len(stripped_len.lstrip("0")) > 18:
+                    raise RequestError(
+                        f"Request body too large (> {MAX_BODY_BYTES} bytes)",
+                        status=413,
+                    )
+                raise RequestError("Invalid Content-Length")
+            content_len = int(stripped_len)
             if content_len > MAX_BODY_BYTES:
                 raise RequestError(
                     f"Request body too large ({content_len} > {MAX_BODY_BYTES} bytes)",
                     status=413,
                 )
+            body_chunks: list[bytes] = []
+            remaining = content_len
+            read_deadline = time.monotonic() + float(socket_timeout_s)
+            orig_timeout = self.connection.gettimeout()
             try:
-                raw_body = self.rfile.read(content_len)
+                while remaining > 0:
+                    time_left = read_deadline - time.monotonic()
+                    if time_left <= 0.0:
+                        raise RequestError("Timed out reading request body", status=408)
+                    self.connection.settimeout(time_left)
+                    chunk = self.rfile.read1(min(remaining, 65536))
+                    if not chunk:
+                        break
+                    body_chunks.append(chunk)
+                    remaining -= len(chunk)
+            except RequestError:
+                raise
             except (TimeoutError, OSError) as exc:
                 raise RequestError(f"Could not read request body: {exc}", status=408) from None
+            finally:
+                try:
+                    self.connection.settimeout(orig_timeout)
+                except OSError:
+                    pass
+            raw_body = b"".join(body_chunks)
             if len(raw_body) != content_len:
                 raise RequestError("Request body shorter than Content-Length")
             try:
@@ -403,7 +500,10 @@ def create_http_server(
 
         def do_POST(self) -> None:  # noqa: N802
             if self.path.split("?", 1)[0].rstrip("/") != "/v1/chat/completions":
-                self._send_error_json(404, f"Unknown path: {self.path}", "not_found")
+                try:
+                    self._send_error_json(404, f"Unknown path: {self.path}", "not_found")
+                except OSError:
+                    self.close_connection = True
                 return
             self._started = False
             try:
@@ -431,7 +531,10 @@ def create_http_server(
                     gen_lock.release()
             except RequestError as exc:
                 if not self._started:
-                    self._send_error_json(exc.status, str(exc), exc.code)
+                    try:
+                        self._send_error_json(exc.status, str(exc), exc.code)
+                    except OSError:
+                        self.close_connection = True
             except (BrokenPipeError, ConnectionResetError, TimeoutError):
                 self.close_connection = True
             except Exception as exc:  # noqa: BLE001 - never drop the connection silently
