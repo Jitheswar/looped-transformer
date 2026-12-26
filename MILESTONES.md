@@ -16,6 +16,7 @@
 
 - **Rule (applies to all `pilot_150m` and `prod_1b` reporting)**: a gain at a higher inference depth counts as **recurrence-depth extrapolation** only when it is measured strictly **beyond the maximum loop depth seen in training** (e.g. if training clamps at `r_max = 32`, evaluate at `r = 48, 64, 96`). Gains at depths up to the training `r_max` are reported as **in-distribution depth gain**, not extrapolation.
 - **Current configs**: both `configs/pilot_150m.yaml` and `configs/prod_1b.yaml` sample training depths clamped to `r_max = 64` (`sampling.py`). So the existing `val_ppl_r64 ≤ val_ppl_r32 + 0.5` checks in the Phase 5 and Phase 6 gates measure in-distribution stability at `r_max`. Extrapolation claims need evaluations at `r > 64` (e.g. `r = 96, 128`), and reports must state the training `r_max` next to every depth result.
+- **Synthetic-eval caution — dynamic operand location (`arXiv:2612.12889`)**: looped models extrapolate well on **fixed-offset** tasks but degrade when operands must be **located dynamically at variable positions** (e.g. ragged trees, or streams with decoys). Do not treat fixed-offset synthetic results (e.g. `synthetic_tasks.py` `PointerChasingGenerator` / `ModularChainGenerator`, `scripts/eval_scaling.py` repeating-prefix batches) as proof of general reasoning; pair them with variable-position or decoy variants and real held-out benchmarks.
 
 ## Phase 5 — HPC Pilot Canary (`configs/pilot_150m.yaml`) `[NEXT — JAN 27]`
 
@@ -36,6 +37,7 @@
 - [ ] Lightweight, read-only diagnostic on the finished `pilot_150m` checkpoint (no training, no change to the frozen baseline): log **per-iteration top-1 token flip rates** and **accuracy across `r = 1..32`** on held-out val (`data/pilot_mix_shards/val_0000.bin`) to check whether the Core improves steadily with depth or degrades past the early iterations.
   - The same study reports that post-hoc confidence/KL readouts match or beat learned exit gates, which supports the locked `halting_probe="coda"` choice (see 7D's learned-exit-gate caveat).
   - Feed the result into Phase 6 depth settings (`r_mean`, `r_max`, Delayed Mixed Depth) and 7D `r_min` / `tau` calibration.
+- [ ] **Calibration vs. loop depth (`arXiv:2612.36998`, `scripts/eval_sweep.py`)**: add **ECE and Brier score vs. loop depth `r`** as a post-pilot eval metric, to measure whether extra recurrence improves self-assessment and calibration compared with longer explicit CoT. Report it per fixed depth and for CDB, with the training `r_max` stated (see Evaluation & Reporting Hygiene). This is a new metric to add later; `eval_sweep.py` does not compute it today.
 
 ## Phase 6 — 1.1B Pretraining & Mid-Training (`configs/prod_1b.yaml`)
 
@@ -49,6 +51,7 @@
    - Use a high-quality filtered web backbone (research best from internet at that time) blended with clean code and math corpora (~60–70% filtered web, ~20–25% code, ~10–15% math/stem) to build broad fluency and world knowledge.
 2. **Stage 2 — Mid-Training / Annealing (Final 10–15% of `prod_1b` tokens during LR decay):**
    - Swap to **strictly highest-quality sets** (curated textbooks, clean math/code, synthetic reasoning traces, and high-signal technical data) while decaying the learning rate to sharpen reasoning and benchmark performance without losing general fluency.
+   - **Multi-epoch headroom note (`arXiv:2612.13385`)**: weight-shared cycle-order looping (our Core design) acts as a structural regularizer under multi-epoch repetition (up to `8×` repetition gave lower validation loss than unlooped baselines). This gives headroom to **repeat high-quality math/code corpora** in Stage 2 rather than diluting them. Still track held-out val PPL per domain as epochs increase, and keep repeated sets decontaminated.
 
 **Delayed Mixed Depth Schedule (Dory 2.0 drop-in — `prod_1b` only; the Jan 27 `pilot_150m.yaml` baseline stays frozen)**
 1. **Shallow phase — first 50% of Stage 1 tokens:** train at a low fixed loop depth (`r = 1`, or a low `r_mean` such as `2–4`) to build broad representations cheaply. The mandatory `[s, e]` adapter injection, noise-initialized `s_0`, and Coda path stay unchanged; only the sampled `r` changes.
@@ -189,6 +192,10 @@
 - [ ] On-policy depth distillation: closes the shallow-vs-deep gap by `≥ 50%` at `r = r_min` (and reports every ladder rung) on held-out `gsm8k`/`MATH`, with `r = 32` accuracy regressing `≤ 1.0 pp` and the abstention, malformed-output, and tool-use gates from Phase 7 still passing. `tests/test_distill_depth.py`: chunked KL matches a dense reference, student rollouts are generated at the student depth, teacher is frozen (no grads), and a 2-step offline tiny-model smoke test passes.
 - [ ] Distillation: off-policy distilled dataset passes decontamination + verifier filters; student SFT/RLVR gains `≥ +3 pp` on target held-out math/code benchmarks over Phase 7 baseline without regressing abstention/tool-use gates.
 - [ ] MoE upcycling: offline unit test verifies router routing to AdamW, exact total/active param counts, and load-balancing loss; continued pretraining beats Phase 6 dense WSD checkpoint on held-out val PPL at matched tokens (with balanced expert utilization and no router collapse).
+
+## Post-`prod_1b` Downstream Applications *(optional, only once `prod_1b` is trained)*
+
+- [ ] **Loop2Vec (`arXiv:2612.07682`)**: extract the **vertical hidden-state trajectory across loop passes at the final token position** to repurpose the checkpoint as a compact dense reasoning embedder / retriever. Read-only use of the trained checkpoint; no change to training or the Frozen Invariants.
 
 ## Future v2 Architecture Backlog *(ideas only — not scheduled, not part of v1 phases)*
 
