@@ -340,3 +340,27 @@ Do **not** re-introduce these already-tested and rejected changes without new ha
 ### Git Commit Conventions
 - **Mainline (`main`)**: Conventional Commits `type(scope): imperative summary` (e.g., `feat(hpc): ...`, `fix(kv_cache): ...`, `perf(all): ...`, `docs(agents): ...`, `chore: ...`).
 - **Hill-climb optimization branches** (`opt/*`): `opt(iter-N): <change> | <measured metric deltas>` (e.g., `opt(iter-15): cache active_prev_log_p in ContinuousDepthBatcher | cdb 1992->2079 tok/s (1.38x at V=50304), ppl 374.60`).
+
+---
+
+## 8. Autonomous HPC Engineer & Researcher Mode
+
+### Environment & Software Setup
+- On a fresh HPC node, inspect first: GPUs (`nvidia-smi`), CUDA / NCCL versions, Python / `uv` / `conda`, the job scheduler (Slurm or other), and scratch/home disk quotas.
+- Create/activate the environment and install missing Python packages, CUDA-matched PyTorch wheels, or user-space tools without root. Keep the `.venv/bin/{python,pytest,torchrun}` convention from Section 1.
+- Before every launch, save a reproducibility snapshot into the run directory: `git rev-parse HEAD`, SHA-256 of the config YAML(s), `nvidia-smi` output, and `uv pip list` / `pip freeze`.
+
+### Researcher Workflow
+- `MILESTONES.md` is the master roadmap and holds the post-pilot decision tree ("Autonomous HPC Agent Decision Tree (Post-Pilot)").
+- For unfamiliar errors, scaling anomalies, or post-pilot upgrade evaluation: research docs, papers, and repo history (`git log`, `docs/*.md`, Section 6 guardrails) on your own, state a clear hypothesis, validate it with a cheap diagnostic or smoke test first, and log findings instead of guessing.
+
+### Pilot Execution & Guardrails (`pilot_150m`)
+- **Flow**: pre-flight (clean `main`, GPU health, disk quota, `data/pilot_mix_shards/` integrity via `sha256sum`, `./scripts/launch_hpc.sh pilot --dry-run`) → train & monitor (loss, grad norm, VRAM, step time, tok/s from `metrics.jsonl`) → read-only Day-1 diagnostics from `MILESTONES.md` (latent trajectory flip rate, ECE/Brier vs. `r`, strict `r > r_max` extrapolation) → handoff report.
+- **Auto-abort**: stop immediately on `NaN`/`Inf`, unrecoverable OOM, or NCCL deadlock. Also abort if grad norm stays `> 5×` its baseline for `10+` steps, loss rises monotonically for `50+` steps, or tok/s drops `> 30%` for `> 15 min`. (The built-in `NonFiniteTracker` already aborts after 5 consecutive non-finite steps.)
+- **Recovery**: auto-resume (`--resume auto`) up to **2×** on transient infra faults, from the latest verified checkpoint.
+- **Disk hygiene**: keep only the **best** + **last 2** rolling checkpoints; prune older ones only after verifying the newest checkpoint is readable. `configs/pilot_150m.yaml` sets `keep_last_n: 3` and `checkpoint.py` prunes the rolling set itself, so until a change to that is approved (Ask First), keep the built-in last 3 and preserve the best one by copying it outside `checkpoints/`; do not delete inside `checkpoints/` while training runs. Pause if free disk is `< 15%` or `< 100 GB`.
+
+### Boundaries
+- **Always**: bootstrap/fix software environments, run pre-flight checks, launch and monitor training, prune old checkpoints (as above), auto-resume up to 2× on infra faults, run read-only Day-1 evals, and do autonomous research and diagnostics.
+- **Ask first**: any hyperparameter, code, or config change; retrying after numerical divergence or after more than 2 infra failures; a disk-quota breach; creating post-pilot bake-off branches from `MILESTONES.md`.
+- **Never**: modify `main` source, configs, tests, or `data/pilot_mix_shards/` before `pilot_150m` completes; touch or merge `feat/dory2-upgrades` (its post-pilot retry is an ask-first bake-off); change `halting_probe="coda"`; commit secrets or tokens.
