@@ -8,7 +8,7 @@
 - **Tokenizer & Vocab**: `tokenizers/looped_50k/tokenizer.json`, `vocab_size = 50304`; reserved IDs `<|endoftext|>=0`, `<|pad|>=1`, `<|im_start|>=2`, `<|im_end|>=3`, `<|think|>=4`, `<|/think|>=5`. **All `50,304` IDs (`0..50303`) are occupied** (0 spare slots).
 - **Adaptive Compute**: `halting_probe="coda"`, `RecycledFinalStateCache`, `ContinuousDepthBatcher`.
 - **Optimizer / Distributed / Loss**: Hybrid Muon + AdamW (`fused=True`), FSDP1 `FULL_SHARD`, Triton chunked `lm_head` + CE (`ignore_index=-100`).
-- **Target Hardware**: `3× NVIDIA A100-80GB` (240 GB VRAM).
+- **Reference Hardware**: configs are sized for a distributed training node with `3` GPUs × `80 GB` (`240 GB` total VRAM); scale `world_size`, micro-batch, and grad accumulation to the available GPUs.
 - **Runtime**: Python `>=3.10`, PyTorch `>=2.5.0` (required for native SDPA `enable_gqa`).
 - **Test Baseline**: `.venv/bin/pytest -q` 100% green (`171` core + `78` Pass-1 audit = `249` pre-Pass-2 baseline, plus Pass-2 audit suites; `0` `torch.compile` graph breaks or recompile warnings).
 
@@ -18,19 +18,19 @@
 - **Current configs**: both `configs/pilot_150m.yaml` and `configs/prod_1b.yaml` sample training depths clamped to `r_max = 64` (`sampling.py`). So the existing `val_ppl_r64 ≤ val_ppl_r32 + 0.5` checks in the Phase 5 and Phase 6 gates measure in-distribution stability at `r_max`. Extrapolation claims need evaluations at `r > 64` (e.g. `r = 96, 128`), and reports must state the training `r_max` next to every depth result.
 - **Synthetic-eval caution — dynamic operand location (`arXiv:2612.12889`)**: looped models extrapolate well on **fixed-offset** tasks but degrade when operands must be **located dynamically at variable positions** (e.g. ragged trees, or streams with decoys). Do not treat fixed-offset synthetic results (e.g. `synthetic_tasks.py` `PointerChasingGenerator` / `ModularChainGenerator`, `scripts/eval_scaling.py` repeating-prefix batches) as proof of general reasoning; pair them with variable-position or decoy variants and real held-out benchmarks.
 
-## Phase 5 — HPC Pilot Canary (`configs/pilot_150m.yaml`) `[NEXT — JAN 27]`
+## Phase 5 — Pilot Canary (`configs/pilot_150m.yaml`) `[NEXT — JAN 27]`
 
 **Tasks**
-- [ ] Pack `data/pilot_mix_shards/` as uncompressed `.tar` (rebuild first with token-deficit mixing & content-hash train/val split if replacing legacy shards), verify `sha256sum` on cluster, clone repo, install `.venv`, pass `./scripts/launch_hpc.sh pilot --dry-run`.
+- [ ] Pack `data/pilot_mix_shards/` as uncompressed `.tar` (rebuild first with token-deficit mixing & content-hash train/val split if replacing legacy shards), verify `sha256sum` on the target node, clone repo, install `.venv`, pass `./scripts/launch_hpc.sh pilot --dry-run`.
 - [ ] Pretrain 5,053 steps (2.98B tokens, ~13.4h @ 35% MFU): `./scripts/launch_hpc.sh pilot`.
 - [ ] Pilot SFT on `configs/sft_general.yaml`: `./scripts/launch_hpc.sh sft checkpoints/pilot_150m/model.safetensors`.
 - [ ] Adaptive-depth sanity check: `scripts/serve.py --checkpoint <sft_ckpt> --show-depth` — confirm exit depth `r_t` increases on math/code vs. simple prose.
-- [ ] Unconditional preemption & resume drill on cluster: send `SIGUSR1`/`SIGTERM` mid-run, confirm launcher exits `0` after clean checkpoint save, then restart with `--resume auto` and verify seamless continuation.
+- [ ] Unconditional preemption & resume drill on the target GPU environment: send `SIGUSR1`/`SIGTERM` mid-run, confirm launcher exits `0` after clean checkpoint save, then restart with `--resume auto` and verify seamless continuation.
 
 **Acceptance Gates**
 - [ ] Steps 1–100: `0` `torch.compile` recompiles, `0` NaN/Inf spikes, peak VRAM `≤ 55 GB/GPU`, steady MFU `≥ 30%`.
 - [ ] Held-out val convergence (`data/pilot_mix_shards/val_0000.bin`): loss drops smoothly from `~10.83` (`ln 50304`) to **`val_ppl_r32 ≤ 30.0`** (loss `≤ 3.40`) on `pilot_150m` (`2.98B` tokens), with **`val_ppl_r32 < val_ppl_r4`** (positive depth gain) and `val_ppl_r64 ≤ val_ppl_r32 + 0.5` (stable extrapolation).
-- [ ] **Unconditional** preemption + `--resume auto` drill passes on cluster: clean exit `0`, zero skipped/duplicated steps, finite weights, and checkpoint metadata valid.
+- [ ] **Unconditional** preemption + `--resume auto` drill passes on the target GPU environment: clean exit `0`, zero skipped/duplicated steps, finite weights, and checkpoint metadata valid.
 
 ### Post-Pilot Diagnostic — Latent Reasoning Trajectory Check (`arXiv:2610.18127`) *(run immediately after `pilot_150m` finishes)*
 
@@ -39,7 +39,7 @@
   - Feed the result into Phase 6 depth settings (`r_mean`, `r_max`, Delayed Mixed Depth) and 7D `r_min` / `tau` calibration.
 - [ ] **Calibration vs. loop depth (`arXiv:2612.36998`, `scripts/eval_sweep.py`)**: add **ECE and Brier score vs. loop depth `r`** as a post-pilot eval metric, to measure whether extra recurrence improves self-assessment and calibration compared with longer explicit CoT. Report it per fixed depth and for CDB, with the training `r_max` stated (see Evaluation & Reporting Hygiene). This is a new metric to add later; `eval_sweep.py` does not compute it today.
 
-## Autonomous HPC Agent Decision Tree (Post-Pilot)
+## Autonomous Post-Pilot Decision Tree
 
 > Locked execution order once `pilot_150m` finishes. Each step's phase gates, the Frozen Invariants, and every caveat in the linked items still apply; this order does not override them or any item marked as needing explicit approval.
 
@@ -53,8 +53,8 @@
 ## Phase 6 — 1.1B Pretraining & Mid-Training (`configs/prod_1b.yaml`)
 
 **Compute Budget & Config Reconciliation**
-- Current `configs/prod_1b.yaml` points at `data/pilot_mix_shards` (`2.98B` train tokens) with `total_steps: 2527` (`1,179,648` tok/step @ 3 GPUs) → **`~132.9h` (`~5.5 days`)** on `3× A100-80GB` at 35% MFU.
-- Scaling to **`15B–30B` tokens** requires **`12,716–25,431` steps** and **`~669–1,337h` (`~28–56 days`)** on `3× A100-80GB` at 35% MFU. Reconcile the target token budget against actual cluster allocation before launching Stage 1 (update `total_steps`, `warmup_steps`, `data_dir`, and compute/hardware plan accordingly).
+- Current `configs/prod_1b.yaml` points at `data/pilot_mix_shards` (`2.98B` train tokens) with `total_steps: 2527` (`1,179,648` tok/step @ 3 GPUs) → **`~132.9h` (`~5.5 days`)** on the reference 3-GPU × 80 GB node at 35% MFU.
+- Scaling to **`15B–30B` tokens** requires **`12,716–25,431` steps** and **`~669–1,337h` (`~28–56 days`)** on the reference 3-GPU × 80 GB node at 35% MFU. Reconcile the target token budget against the actual GPU allocation before launching Stage 1 (update `total_steps`, `warmup_steps`, `data_dir`, and compute/hardware plan accordingly).
 
 **Staged Dataset Strategy (Stages 1–2)**
 1. **Stage 1 — Base Pretraining (85–90% of `prod_1b` token budget):**
@@ -76,7 +76,7 @@
 
 **Tasks**
 - [ ] Implement the opt-in **Delayed Mixed Depth** schedule above (`config.py`, `sampling.py`, `scripts/train.py`, `configs/prod_1b.yaml`), including checkpoint metadata and the boundary contract.
-- [ ] Reconcile `configs/prod_1b.yaml` token target & allocation: either confirm a smaller budget (e.g. `3B–6B` tokens) or update `data_dir`, `total_steps` (`12,716` for 15B / `25,431` for 30B), `warmup_steps`, and multi-job wall-time plan (`~28–56 days` on `3× A100-80GB`, or add nodes/GPUs).
+- [ ] Reconcile `configs/prod_1b.yaml` token target & allocation: either confirm a smaller budget (e.g. `3B–6B` tokens) or update `data_dir`, `total_steps` (`12,716` for 15B / `25,431` for 30B), `warmup_steps`, and multi-job wall-time plan (`~28–56 days` on the reference 3-GPU × 80 GB node, or add nodes/GPUs).
 - [ ] Expand decontamination (`src/looped_tf/decontaminate.py`, `configs/data_pilot_mix.yaml`): extend `SUPPORTED_BENCHMARKS` beyond `arc_challenge`, `hellaswag`, `gsm8k` to include **`MATH`** (and any additional Phase 7 eval sets, e.g., HumanEval/MBPP/MMLU), handle short items (`< 13` words), and invalidate/rebuild cached indexes whenever the benchmark list changes.
 - [ ] Add WSD LR schedule (`lr_schedule: "wsd"`: linear warmup → constant stable LR → configurable decay) in `src/looped_tf/config.py` and `scripts/train.py` (enables pause/eval/budget extension or MoE upcycling).
 - [ ] Optimizer scaling (`src/looped_tf/optim.py`): keep verified **RMS-matching LR scale `0.5 · √max(rows, cols)`** with decoupled weight decay (already implemented and validated in `docs/OPTIMIZATION_LOG.md` Iter 5: `val_ppl_r32` `392.90 → 376.68`; do **not** revert to Moonlight's `0.2 · √max(A, B)` or raise to `1.0` which overshot `+16.47` PPL).
@@ -86,7 +86,7 @@
 - [ ] **Scaling stability — DeepLoop visit-aware residual scaling (`arXiv:2607.13491`, conditional)**: scale residual branches by total parameter visits (`r × L`) instead of the nominal layer count `L`. **Designated first-line fix** if scaling from `pilot_150m` to `prod_1b`, or pushing `r_max = 64`, triggers loss spikes or activation-norm drift; FPRM (`arXiv:2606.18206`) and STARS (`arXiv:2605.26733`) in the Post-Pilot Research Backlog are the next fallbacks.
   - **Prior-result caveat**: `AGENTS.md` Section 6 records that scaling Core `norm_post` init by `core_layers * r_mean` (Iter 13) was flat / `+0.11` PPL and hurt depth gain on stable runs. Apply DeepLoop only when the trigger above fires, as an opt-in config change, and re-check depth gain (`val_ppl_r32 < val_ppl_r4`) and the extrapolation rule against the unscaled run.
 - [ ] **QK-Norm gain clipping safeguard** (`src/looped_tf/optim.py`, `src/looped_tf/attention.py`): both `pilot_150m.yaml` and `prod_1b.yaml` enable `use_qk_norm: true` (`RMSNorm(head_dim)` before RoPE/SDPA), so rescaling `W_q^h`/`W_k^h` (vanilla MuonClip/QK-Clip) is **cancelled out by QK-Norm** and ineffective. If attention logit spikes appear at `r_mean=32`, clip/rescale the **QK-Norm learnable gain weights** (`q_norm.weight`, `k_norm.weight`) instead. Note the **SDPA visibility constraint**: fused FlashAttention/SDPA does not expose per-head max attention logits `S_max^h`, so monitoring requires either a periodic diagnostic eager/math attention pass or a custom Triton kernel returning `lse`/max logits.
-- [ ] Build Stage-1 & Stage-2 token shards on HPC (FineWeb-Edu, StarCoderData / The Stack v2, FineMath, Cosmopedia v2; Stage 2: `OpenR1-Math-220k`, `OpenThoughts3`, `Python-Edu`).
+- [ ] Build Stage-1 & Stage-2 token shards on the target environment (FineWeb-Edu, StarCoderData / The Stack v2, FineMath, Cosmopedia v2; Stage 2: `OpenR1-Math-220k`, `OpenThoughts3`, `Python-Edu`).
   - **Source access caveat**: **The Stack v2** and **Python-Edu** ship **Software Heritage (`blob_id`) file IDs**, NOT raw source text — fetch file contents from Software Heritage S3 (or a pre-materialized text mirror such as `starcoderdata` / `the-stack-smol-xl`) before running `scripts/prepare_data.py`, rather than assuming direct `hf:` text streaming.
 - [ ] Stage 1 (Stable): launch `./scripts/launch_hpc.sh prod` at constant LR after `warmup_steps`.
 - [ ] Stage 2 (Annealing, final 10–15% tokens): swap `data_dir` to Stage-2 shards and run WSD decay.
@@ -128,7 +128,7 @@
   - **Shallow-heavy rollout mix**: keep the per-batch tier ratio shallow-heavy (e.g. `4:1:1:1` shallow-to-deep) to keep rollout generation throughput high. Log per-tier pass rate, reward, and rollout tok/s, and refresh `p_0` periodically as the policy improves.
   - Depth is **assigned by the curriculum, never rewarded or penalized**, which keeps the Unpenalized CoT rule below intact.
 - [ ] **RLTT — Rewarding Latent Thought Trajectories (`arXiv:2602.10520`, post-pilot RLVR upgrade candidate)**: used alongside DAPO / Dr. GRPO and the difficulty-aware loop routing above. Assign RL credit across the **intermediate latent loop trajectory** rather than only the final loop's output, to stabilize monotonic convergence over loop steps and improve accuracy at every loop budget.
-  - **VRAM trade-off**: per-loop log-probs make memory grow linearly with loop count, which lowers the maximum packed sequence length per GPU. The paper reports this is offset by `~10%` shorter responses and faster total RL wall-time; measure both on `3× A100-80GB` before adopting.
+  - **VRAM trade-off**: per-loop log-probs make memory grow linearly with loop count, which lowers the maximum packed sequence length per GPU. The paper reports this is offset by `~10%` shorter responses and faster total RL wall-time; measure both on the target GPU environment before adopting.
   - **Contracts**: per-loop log-probs are read through the locked `halting_probe="coda"` path at the same replayed `r_prompt` for `π_old` / `π_θ` / `π_ref` (`π_θ / π_old == 1.0` at step 0 for every loop index). Credit is outcome-based only: the Unpenalized CoT rule below still holds (no penalty on `<|think|>` content or on depth `r_t`).
   - Gate (opt-in, ablated vs. the same DAPO / Dr. GRPO objective without RLTT): accuracy at every routed depth tier is equal or better on held-out `gsm8k` / `MATH`, per-loop accuracy is non-decreasing in loop index, and peak VRAM and max packed sequence length are reported.
 - [ ] Deterministic verifiers in `src/looped_tf/verifiers.py`: math (`sympy` + boxed extraction), code (sandboxed Python + timeouts + unit tests), tool use (strict JSON/schema validation).
@@ -196,7 +196,7 @@
   - **Ladder**: distill step by step to shallower loop counts (e.g. `32 → 16 → 8 → 4 → 2 → 1`, down to `r_min`). Each rung initializes from the previous rung's student, and the **student generates its own rollouts** at its current depth. The loss is per-token (reverse) KL to the frozen teacher's logits on those student samples. No external reward model or verifier is required.
   - **Weight-sharing caveat**: every depth shares the same Core weights, so pushing shallow depths can regress deep-depth behavior. Mix in prompts evaluated at the higher rungs (or a teacher-depth self-consistency term) and gate on non-regression at `r = 32`.
   - **Implementation notes**: teacher forwards run `no_grad`/`inference_mode` at fixed depth. The full-vocab KL (`V = 50304`) needs a chunked soft-target kernel (the current Triton chunked CE only supports hard labels). Any new 2D parameters must follow `_ADAMW_ONLY_TOKENS` routing. Re-run 7D CDB calibration (`r_min`, `tau`) afterwards, because exit depths will shift.
-- [ ] *(Secondary / optional)* Open-weights distillation (`scripts/distill_data.py`): batched vLLM on `3× A100-80GB` using Apache 2.0 teachers (selected via current research) to generate **off-policy** teacher-distilled SFT/RLVR data (not on-policy student rollouts).
+- [ ] *(Secondary / optional)* Open-weights distillation (`scripts/distill_data.py`): batched vLLM on the available GPUs using Apache 2.0 teachers (selected via current research) to generate **off-policy** teacher-distilled SFT/RLVR data (not on-policy student rollouts).
   - **Tokenizer mismatch caveat**: student uses custom `looped_50k` (`vocab_size=50304`), so **logit/KL distillation is incompatible** with external teachers without cross-tokenizer alignment/projection; restrict to text/sequence-level distillation.
   - **vLLM `TP=3` head-count divisibility**: while `prod_1b` itself (`n_heads=18, n_kv_heads=6`) is divisible by 3, many Apache 2.0 teachers use power-of-2 head counts (e.g., `n_kv_heads=4/8`, `n_heads=32/40/64`) that fail `tensor_parallel_size=3`. Select a teacher with `n_heads % 3 == 0` and `n_kv_heads % 3 == 0`, or run vLLM with `TP=1`/`TP=2` or data-parallel replicas.
 - [ ] Sparse upcycling (`1.1B` dense → MoE, `E = 8` experts, top-2 active): branch from Phase 6 WSD stable checkpoint, duplicate FFNs (`42.47M` params/layer in `prod_1b`: `d=2304, mlp=6144`), add load-balanced routers, and continue pretraining.
@@ -210,7 +210,7 @@
 - [ ] Distillation: off-policy distilled dataset passes decontamination + verifier filters; student SFT/RLVR gains `≥ +3 pp` on target held-out math/code benchmarks over Phase 7 baseline without regressing abstention/tool-use gates.
 - [ ] MoE upcycling: offline unit test verifies router routing to AdamW, exact total/active param counts, and load-balancing loss; continued pretraining beats Phase 6 dense WSD checkpoint on held-out val PPL at matched tokens (with balanced expert utilization and no router collapse).
 
-### Post-Pilot Research Backlog (Late-2026 Candidates) *(bake off only after `pilot_150m` completes on 3× A100-80GB)*
+### Post-Pilot Research Backlog (Late-2026 Candidates) *(bake off only after `pilot_150m` completes)*
 
 > Not scheduled work. Each item runs on its own branch off post-pilot `main`, is opt-in (default off ⇒ bit-identical to current behavior), and must pass the existing Frozen Invariants, test baseline, and `AGENTS.md` Section 6 guardrails before any merge. Code, configs, tests, and data on `main` stay frozen at the `9e044aa` baseline until the Jan 27 pilot is done.
 

@@ -1,6 +1,6 @@
 # AGENTS.md — Engineering Manual for `looped-transformer`
 
-High-signal engineering reference for coding agents working in `looped-transformer` (`looped-tf`), a weight-shared **Prelude–Core–Coda Looped Transformer** in PyTorch 2.5+ targeting 3× NVIDIA A100-80GB HPC training and Continuous Depth Batching (CDB) inference.
+High-signal engineering reference for coding agents working in `looped-transformer` (`looped-tf`), a weight-shared **Prelude–Core–Coda Looped Transformer** in PyTorch 2.5+ targeting multi-GPU distributed training (DDP / FSDP1) and Continuous Depth Batching (CDB) inference.
 
 ---
 
@@ -8,14 +8,14 @@ High-signal engineering reference for coding agents working in `looped-transform
 
 - **Package**: `looped-tf` v0.1.0 (`pyproject.toml`, `setuptools` `src` layout under `src/looped_tf/`).
 - **License**: Root `LICENSE` — `MIT + NO CLAUDE License (MITNC-1.0)` (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`, source-available; not OSI open source). Preserve the license notice and Section 2 flow-down in redistributions/derivatives.
-- **Runtime**: Python `>=3.10`, PyTorch `>=2.5.0` (required for native SDPA `enable_gqa`). Local dev verified on Python `3.12.16`, PyTorch `2.16.0+cu132`, Triton `3.9.0`, RTX 3050 6GB; target HPC node is 3× NVIDIA A100-80GB.
+- **Runtime**: Python `>=3.10`, PyTorch `>=2.5.0` (required for native SDPA `enable_gqa`). Verified with Python `3.12.16`, PyTorch `2.16.0+cu132`, Triton `3.9.0` on a single consumer GPU. The configs are sized for a reference distributed training node with 3 GPUs × 80 GB; scale `world_size`, micro-batch, and grad accumulation to the available GPUs.
 - **Dependencies** (`pyproject.toml`):
   - Core: `torch>=2.5.0`, `safetensors>=0.4.0`, `pyyaml>=6.0`, `numpy>=1.26.0`, `tiktoken>=0.7.0`, `tokenizers>=0.20.0,<1.0.0`.
   - Extras: `dev` (`pytest>=8.0`), `eval` (`lm-eval>=0.4.0`).
   - Lazy-imported optional deps (never top-level imports in core modules): `datasets`, `pyarrow` (`data_mix.py`, `sft_data.py`, `decontaminate.py`).
 - **Virtualenv & test runner**: Always invoke `.venv/bin/python`, `.venv/bin/pytest`, and `.venv/bin/torchrun`. `pyproject.toml` sets `testpaths = ["tests"]` and `addopts = "-q"`. Serialize concurrent GPU runs with `flock /tmp/looped_tf_gpu.lock ...`.
 - **Git branches**:
-  - `main`: integrated mainline (all features, 5-track swarm optimizations, HPC hardening, warmup tuning).
+  - `main`: integrated mainline (all features, 5-track swarm optimizations, distributed-training hardening, warmup tuning).
   - `opt/autonomous-hill-climb`: historical 15-iteration autonomous hill-climb branch (`opt(iter-N): ... | metrics`).
 - **`.gitignore` boundaries**:
   - **Never commit**: `.venv/`, `data/`, `checkpoints/`, `runs/`, `__pycache__/`, `*.egg-info/`, `.pytest_cache/`, `*.pyc`, `/tmp/`.
@@ -68,8 +68,8 @@ High-signal engineering reference for coding agents working in `looped-transform
 | `eval_sweep.py` | Runs `lm-eval` across fixed depths + CDB `tau` grid; writes `sweep_results.json` and `pareto_report.md`. |
 | `serve.py` | Interactive CLI (`/reset`, `/stats`, `/quit`) and OpenAI-compatible HTTP/SSE server (`GET /health`, `POST /v1/chat/completions`) over `CDBStreamingEngine`. |
 | `bench_cdb.py` | Benchmarks CDB vs fixed-depth `r_max` on synthetic 50/50 easy/hard workload + `CopyOnExitCache` parity (`--verify` asserts accuracy, throughput, zero padding). |
-| `calc_hpc_batch.py` | Analytical 3× A100-80GB FSDP1 VRAM & wall-time estimator using `meta`-device exact param counts. |
-| `launch_hpc.sh` | Production 3-GPU `torchrun` launcher (`pilot \| prod \| sft <ckpt>`) with env exports, pre-flight checks, `--dry-run`, `--resume auto`, worker-direct `SIGUSR1` preemption (`PREEMPT_GRACE_SECONDS=300`) with `LOOPED_TF_PREEMPT_DONE_FILE` sentinel preserving exit `0`. |
+| `calc_hpc_batch.py` | Analytical FSDP1 VRAM & wall-time estimator for a given world size and per-GPU VRAM (defaults: 3 GPUs × 80 GB) using `meta`-device exact param counts. |
+| `launch_hpc.sh` | Multi-GPU `torchrun` launcher (defaults to 3 GPUs) (`pilot \| prod \| sft <ckpt>`) with env exports, pre-flight checks, `--dry-run`, `--resume auto`, worker-direct `SIGUSR1` preemption (`PREEMPT_GRACE_SECONDS=300`) with `LOOPED_TF_PREEMPT_DONE_FILE` sentinel preserving exit `0`. |
 | `launch_pilot.sh` | Legacy single/N-GPU launcher (`NUM_GPUS=1`, `--resume auto`, `TERM`/`USR1`/`INT` traps with `LOOPED_TF_PREEMPT_FILE`/`DONE_FILE` exiting `0` on clean preemption; used by `verify_multigpu_fsdp.sh`). |
 | `verify_multigpu_fsdp.sh` | 2-GPU FSDP1 + DCP verification (`[SKIP]` exit 0 if `<2` GPUs): runs FSDP pytest + 50-step `pilot_150m` smoke & resume drill. |
 
@@ -87,7 +87,7 @@ High-signal engineering reference for coding agents working in `looped-transform
 | `docs/OPTIMIZATION_LOG.md` | 15-iteration autonomous hill-climb log (`509.58 -> 374.60` PPL, `-58%` VRAM, `+28%` train tok/s, `+31%` CDB tok/s). |
 | `docs/REASONING_DEPTH_REPORT.md` | Multi-step reasoning (`Z_16` Modular + Pointer Chasing), KV-cache degradation audit, `coda` probe lock, Core-bypass ablation. |
 | `docs/TOKENIZER_OPT_LOG.md` | `looped_50k` pre-tokenizer ablations (`abl2_latex`), non-digit compression, `encode_batch` 2.56×–5.26× speedup. |
-| `docs/HPC_PREFLIGHT.md` | 3× A100-80GB analytical VRAM (`pilot`: 48.69 GB, `prod`: 60.55 GB), preemption drill (`|Δloss| = 0.000e+00`), launch commands. |
+| `docs/HPC_PREFLIGHT.md` | Reference 3-GPU × 80 GB analytical VRAM (`pilot`: 48.69 GB, `prod`: 60.55 GB), preemption drill (`|Δloss| = 0.000e+00`), launch commands. |
 | `docs/SWARM_OPT_LOG.md` | 5-track parallel optimization & reliability log (kept wins, verified bugfixes, 12 reverted experiments). |
 | `tokenizers/looped_50k/` | Tracked production tokenizer: `tokenizer.json` (50,304 vocab, 1 GB corpus, 165,397 docs) and `tokenizer_meta.json`. |
 | `ablation_runs/` | 19 tracked result artifacts: 8 WT103 JSONs, 5 `core_bypass_*.json` + `core_bypass_wt103.md`, 5 `reasoning_depth_*.json`. |
@@ -105,7 +105,7 @@ No custom pytest markers are declared; GPU/CUDA/FSDP tests skip at runtime via `
 | `test_distributed.py` | 4 | CPU (`gloo`, `mp`) | Rank-0 depth broadcast, 1-vs-2-rank DDP loss determinism (real `DDP.forward`), safetensors contract, DDP+Muon DCP reshard. |
 | `test_eval_adapter.py` | 12 | `importorskip("lm_eval")` | `LoopedTFHarnessLM` fixed & CDB, `recycled`/`copy_on_exit`, stats, stop strings, `byte` tok, registry. |
 | `test_eval_sweep.py` | 1 | `importorskip("lm_eval")` | `eval_sweep.py` CLI writing `sweep_results.json` & `pareto_report.md`. |
-| `test_hpc_preflight.py` | 5 | CPU (subprocess) | 3× A100-80GB config schema/VRAM gate, `calc_hpc_batch.py --json`, `launch_hpc.sh` dry runs. |
+| `test_hpc_preflight.py` | 5 | CPU (subprocess) | Reference 3-GPU × 80 GB config schema/VRAM gate, `calc_hpc_batch.py --json`, `launch_hpc.sh` dry runs. |
 | `test_kv_equivalence.py` | 18 | CUDA-skip on bf16 parity | `r`-invariant KV memory, fp32/bf16 parity, `Recycled` vs `CopyOnExit`, fixed-point parity, `v_scratch` reset, cached `log_p`. |
 | `test_norms_stability.py` | 4 | CUDA-skip on bf16 | SandwichNorm, no step emb default, noise-matched `s_0` RMS, bounded RMS & zero NaN/Inf `r=1..64`. |
 | `test_opt_compile.py` | 4 | All 4 CUDA-skip (`compile`, `triton`) | `position_ids` 0 graph breaks + RoPE growth, fp32 master + autocast 0 `recompile_limit`, fullgraph Triton CE. |
@@ -207,28 +207,28 @@ flock /tmp/looped_tf_gpu.lock .venv/bin/pytest -v --tb=short
 # CPU-only run (automatically skips CUDA-gated tests)
 CUDA_VISIBLE_DEVICES="" .venv/bin/pytest -q
 
-# Fast targeted optimization / HPC / serving checks
+# Fast targeted optimization / distributed launch / serving checks
 .venv/bin/pytest tests/test_opt_hpc.py tests/test_opt_serving.py tests/test_opt_dataloader.py tests/test_hpc_preflight.py -q
 
 # 2-GPU FSDP + DCP verification (exits 0 with [SKIP] if <2 GPUs)
 bash scripts/verify_multigpu_fsdp.sh
 ```
 
-### Training, SFT & HPC Launch
+### Training, SFT & Distributed Launch
 ```bash
-# Dry-run 3x A100-80GB HPC launcher (verifies env, artifacts, resolved torchrun cmd;
+# Dry-run the multi-GPU launcher (verifies env, artifacts, resolved torchrun cmd;
 # `sft` checks `-e <ckpt>` even under `--dry-run`, so pass a real checkpoint dir or an
 # existing placeholder path such as `configs/pilot_150m.yaml` when none exists yet)
 ./scripts/launch_hpc.sh pilot --dry-run
 ./scripts/launch_hpc.sh prod --dry-run
 ./scripts/launch_hpc.sh sft configs/pilot_150m.yaml --dry-run
 
-# Launch 3x A100-80GB runs (auto-resumes via --resume auto; handles SIGTERM/SIGUSR1)
+# Launch multi-GPU runs (auto-resumes via --resume auto; handles SIGTERM/SIGUSR1)
 ./scripts/launch_hpc.sh pilot
 ./scripts/launch_hpc.sh prod
 ./scripts/launch_hpc.sh sft checkpoints/pilot_150m
 
-# Analytical 3x A100-80GB VRAM & wall-time sizing
+# Analytical VRAM & wall-time sizing (set --world-size / --gpu-vram-gb to the available GPUs)
 .venv/bin/python scripts/calc_hpc_batch.py --world-size 3 --gpu-vram-gb 80.0
 
 # Direct single-GPU / debug pretraining
@@ -290,7 +290,7 @@ NUM_GPUS=1 bash scripts/launch_pilot.sh --config configs/tiny_debug.yaml --outpu
 3. **Gated code dataset in `configs/data_pilot_mix.yaml`**: `bigcode/starcoderdata` is gated on Hugging Face and requires `HF_TOKEN`. For ungated local ablations, substitute `bigcode/the-stack-smol-xl` (`data/python`, `data/c`, `data/rust`).
 4. **Stale param-count comments & older docs**: `configs/pilot_150m.yaml` line 1 comments `~153M`, but actual unique parameter count is **`161,939,584`** (`161.9M`). `configs/prod_1b.yaml` is **`1,103,110,656`** (`1,103.1M`) after aligning `vocab_size` to `50304` (`docs/ABLATION_RESULTS.md` and `docs/REASONING_DEPTH_REPORT.md` cite pre-alignment `1,018.8M` at 32k).
 5. **`scripts/calc_hpc_batch.py` unit label**: Computes memory in binary **GiB** (`1024**3`) but prints the label `GB`.
-6. **`scripts/launch_pilot.sh` feature gap**: Uses `--resume auto`, traps `TERM`/`USR1`/`INT` with `LOOPED_TF_PREEMPT_FILE`/`DONE_FILE` (`PREEMPT_GRACE_SECONDS=300`), and exits `0` on confirmed preemption save, but lacks `--dry-run` and `TOKENIZERS_PARALLELISM=false`. Prefer `scripts/launch_hpc.sh` for HPC jobs.
+6. **`scripts/launch_pilot.sh` feature gap**: Uses `--resume auto`, traps `TERM`/`USR1`/`INT` with `LOOPED_TF_PREEMPT_FILE`/`DONE_FILE` (`PREEMPT_GRACE_SECONDS=300`), and exits `0` on confirmed preemption save, but lacks `--dry-run` and `TOKENIZERS_PARALLELISM=false`. Prefer `scripts/launch_hpc.sh` for multi-GPU / scheduled jobs.
 7. **`SFTConfig` lacks `grad_accum` & linear resume skip**: `scripts/sft.py` always runs 1 micro-batch per optimizer step (no `grad_accum`). `SFTBatchLoader.load_state_dict` fast-forwards on resume by iterating `state.get("examples_consumed", target_batches * self.batch_size)` packed examples (CPU time scales linearly with step count).
 8. **`scripts/eval_scaling.py` uses synthetic data**: Evaluates on `_make_val_batch` repeating-prefix random token batches, not real validation shards.
 9. **`NonFiniteTracker.check_step(..., is_dist=False)`**: Both `train.py` and `sft.py` pass only the already-reduced `grad_norm` with `is_dist=False`, relying on distributed `clip_grad_norm_` to have synchronized non-finite gradients across ranks. Do not replace `clip_grad_norm_` with a rank-local norm without flipping `is_dist=True`.
@@ -307,7 +307,7 @@ Do **not** re-introduce these already-tested and rejected changes without new ha
 | Subsystem | Rejected / Reverted Idea | Why It Failed (Measured) | Keep Instead |
 |---|---|---|---|
 | **Norms** (`norms.py`) | Fused `F.rms_norm` (Iter 1, 2, 9) | Iter 1 broke `test_compile` (`autocast(bf16)` promotes `F.rms_norm` output to fp32 -> graph split); Iter 2 (`autocast(False)`) regressed `+3.78` PPL; Iter 9 post-H1 was `-1.85%/-3.30%` tok/s. | Custom `RMSNorm` + widening guards in `model.py`. |
-| **Loss / Triton** (`model.py`) | Eager PyTorch chunked CE (Iter 4); `exp2`/`log2` or `BLOCK_SIZE=8192/16384` or `num_warps=4/16` in Triton CE | Eager CE lost `-20.5%` tok/s; kernel is 100% memory-bound and larger blocks/warps hurt registers & A100 occupancy (`25–75%` vs `87.5%`). | Triton in-place chunked CE (`chunk_size=1024, BLOCK_SIZE=4096, num_warps=8`). |
+| **Loss / Triton** (`model.py`) | Eager PyTorch chunked CE (Iter 4); `exp2`/`log2` or `BLOCK_SIZE=8192/16384` or `num_warps=4/16` in Triton CE | Eager CE lost `-20.5%` tok/s; kernel is 100% memory-bound and larger blocks/warps hurt registers & GPU occupancy on the reference 80 GB datacenter GPUs (`25–75%` vs `87.5%`). | Triton in-place chunked CE (`chunk_size=1024, BLOCK_SIZE=4096, num_warps=8`). |
 | **Compile** (`configs/*.yaml`) | `compile_mode="max-autotune"` or `"max-autotune-no-cudagraphs"` default | Plain `"max-autotune"` CUDA graphs fail on variable `r` / FSDP; `-no-cudagraphs` took 3.4×–4.7× longer to compile with identical tok/s. | `compile_mode="default"`. |
 | **Optimizer** (`optim.py`) | Muon RMS scale `1.0 * sqrt(max(r,c))` (Iter 8); Polar Express NS5 (Iter 11); NS5 `.contiguous()` / col-major `out=` prealloc | Scale `1.0` overshot `+16.47` PPL; Polar Express failed 2-rank FSDP `1e-4` parity (`0.00010014`); `.contiguous()`/`out=` caused `~1.5–2e-3` cuBLAS drift & slower speed. | Quintic NS5 `(3.4445, -4.7750, 2.0315)`, RMS scale `0.5 * sqrt(max(r,c))`, row-major ping-pong scratch. |
 | **Core Init & Arch** (`model.py`, `configs/`) | Scaling `norm_post` by `core_layers * r_mean` (Iter 13); `1-6-1` or `norm_post` init `0.05`/`0.10`; `use_stateloop=True` default | `core_layers*r_mean` was flat/+0.11 PPL & hurt depth gain; `1-6-1` regressed WT103 `+4.69` PPL; `init=0.05/0.10` regressed `+2.74..+10.49` PPL (and Pointer `k>=2` over unary `[HOP_ID]*k` stalled even without Core bypass); `StateLoop` regressed `+7.95` PPL on WT103. | `pilot_150m` `2-6-2`, `prod_1b` `4-6-4`, `core_norm_post_init_scale=0.02`, `core_norm_post_lr_mult=1.0`, `use_stateloop=False` (opt-in). |
@@ -327,7 +327,7 @@ Do **not** re-introduce these already-tested and rejected changes without new ha
 - **Optimizer / Hot Loop / Distributed**: `test_distributed.py`, `test_upgrades.py`, `test_opt_hotloop.py` (must preserve `1e-4` 2-rank FSDP Muon parity).
 - **KV Cache / CDB / Serving**: `test_kv_equivalence.py`, `test_opt_serving.py`, `test_serve.py`, plus `scripts/bench_cdb.py --verify`.
 - **Data / Tokenizer / Decontam / SFT**: `test_tokenizer.py`, `test_data_pipeline.py`, `test_decontaminate.py`, `test_sft.py`, `test_opt_dataloader.py`.
-- **Checkpointing / Preemption / HPC / Telemetry**: `test_checkpoint_resume.py`, `test_preemption.py`, `test_telemetry.py`, `test_hpc_preflight.py`, `test_opt_hpc.py`, plus `launch_hpc.sh {pilot,prod,sft ...} --dry-run`.
+- **Checkpointing / Preemption / Launch / Telemetry**: `test_checkpoint_resume.py`, `test_preemption.py`, `test_telemetry.py`, `test_hpc_preflight.py`, `test_opt_hpc.py`, plus `launch_hpc.sh {pilot,prod,sft ...} --dry-run`.
 - **Eval / Reasoning Depth**: `test_eval_adapter.py`, `test_eval_sweep.py`, `test_reasoning_depth.py`.
 
 ### Definition of Done
@@ -338,20 +338,20 @@ Do **not** re-introduce these already-tested and rejected changes without new ha
 5. Check `git status` to ensure no ignored or stray artifacts (`data/`, `checkpoints/`, `runs/`, temp files) are staged.
 
 ### Git Commit Conventions
-- **Mainline (`main`)**: Conventional Commits `type(scope): imperative summary` (e.g., `feat(hpc): ...`, `fix(kv_cache): ...`, `perf(all): ...`, `docs(agents): ...`, `chore: ...`).
+- **Mainline (`main`)**: Conventional Commits `type(scope): imperative summary` (e.g., `feat(launch): ...`, `fix(kv_cache): ...`, `perf(all): ...`, `docs(agents): ...`, `chore: ...`).
 - **Hill-climb optimization branches** (`opt/*`): `opt(iter-N): <change> | <measured metric deltas>` (e.g., `opt(iter-15): cache active_prev_log_p in ContinuousDepthBatcher | cdb 1992->2079 tok/s (1.38x at V=50304), ppl 374.60`).
 
 ---
 
-## 8. Autonomous HPC Engineer & Researcher Mode
+## 8. Autonomous Training & Research Agent Mode
 
 ### Environment & Software Setup
-- On a fresh HPC node, inspect first: GPUs (`nvidia-smi`), CUDA / NCCL versions, Python / `uv` / `conda`, the job scheduler (Slurm or other), and scratch/home disk quotas.
+- On a fresh distributed training node, inspect first: GPUs (`nvidia-smi`), CUDA / NCCL versions, Python / `uv` / `conda`, the job scheduler (if applicable), and scratch/home disk quotas.
 - Create/activate the environment and install missing Python packages, CUDA-matched PyTorch wheels, or user-space tools without root. Keep the `.venv/bin/{python,pytest,torchrun}` convention from Section 1.
 - Before every launch, save a reproducibility snapshot into the run directory: `git rev-parse HEAD`, SHA-256 of the config YAML(s), `nvidia-smi` output, and `uv pip list` / `pip freeze`.
 
 ### Researcher Workflow
-- `MILESTONES.md` is the master roadmap and holds the post-pilot decision tree ("Autonomous HPC Agent Decision Tree (Post-Pilot)").
+- `MILESTONES.md` is the master roadmap and holds the post-pilot decision tree ("Autonomous Post-Pilot Decision Tree").
 - For unfamiliar errors, scaling anomalies, or post-pilot upgrade evaluation: research docs, papers, and repo history (`git log`, `docs/*.md`, Section 6 guardrails) on your own, state a clear hypothesis, validate it with a cheap diagnostic or smoke test first, and log findings instead of guessing.
 
 ### Pilot Execution & Guardrails (`pilot_150m`)
@@ -365,8 +365,8 @@ Do **not** re-introduce these already-tested and rejected changes without new ha
 - **Ask first**: any hyperparameter, code, or config change; retrying after numerical divergence or after more than 2 infra failures; a disk-quota breach; creating post-pilot bake-off branches from `MILESTONES.md`.
 - **Never**: modify `main` source, configs, tests, or `data/pilot_mix_shards/` before `pilot_150m` completes; touch or merge `feat/dory2-upgrades` (its post-pilot retry is an ask-first bake-off); change `halting_probe="coda"`; commit secrets or tokens.
 
-### HPC Operational Realities
+### Distributed & Offline Environment Guardrails
 - **Offline-first compute nodes**: assume compute nodes may have restricted or no outbound internet. Stage wheels, tokenizers, and datasets on shared storage from an internet-enabled node before launching jobs. Default to `WANDB_MODE=offline` alongside the local `metrics.jsonl` logging (the repo has no WandB dependency today; `TelemetryLogger` JSONL is the source of truth).
 - **Shard checksum verification**: during pre-flight, verify `data/pilot_mix_shards/` against a `SHA256SUMS` manifest generated locally before upload (`sha256sum -c`). Keep the manifest outside the shard directory so the shards stay untouched. Abort the launch if any shard is missing or fails validation.
-- **Wall-time & checkpoint cadence**: check the cluster's max job wall-time before launching. Rolling checkpoints should land every ~30–60 minutes to limit lost A100 time on preemption, and a clean resume from the latest checkpoint must be verified. Note: `configs/pilot_150m.yaml` uses `checkpoint_interval: 1000` steps, about `2.6h` at the planned `~13.4h` / 5,053 steps (~190–380 steps would hit 30–60 min). Changing it is a config change (ask first); until then, rely on the `SIGTERM`/`SIGUSR1` preemption checkpoint and size jobs against the wall-time limit.
-- **Git & secrets boundary**: treat the HPC node as read-only for Git unless it is explicitly configured with a scoped deploy key or PAT. Never write credentials into repo files, logs, or scripts, and ask before pushing branches from the cluster.
+- **Wall-time & checkpoint cadence**: check the job scheduler's max job wall-time (if applicable) before launching. Rolling checkpoints should land every ~30–60 minutes to limit lost GPU time on preemption, and a clean resume from the latest checkpoint must be verified. Note: `configs/pilot_150m.yaml` uses `checkpoint_interval: 1000` steps, about `2.6h` at the planned `~13.4h` / 5,053 steps (~190–380 steps would hit 30–60 min). Changing it is a config change (ask first); until then, rely on the `SIGTERM`/`SIGUSR1` preemption checkpoint and size jobs against the wall-time limit.
+- **Git & secrets boundary**: treat the training node as read-only for Git unless it is explicitly configured with a scoped deploy key or PAT. Never write credentials into repo files, logs, or scripts, and ask before pushing branches from the training node.
