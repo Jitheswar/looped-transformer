@@ -26,6 +26,12 @@
 - [ ] Held-out val convergence (`data/pilot_mix_shards/val_0000.bin`): loss drops smoothly from `~10.83` (`ln 50304`) to **`val_ppl_r32 ≤ 30.0`** (loss `≤ 3.40`) on `pilot_150m` (`2.98B` tokens), with **`val_ppl_r32 < val_ppl_r4`** (positive depth gain) and `val_ppl_r64 ≤ val_ppl_r32 + 0.5` (stable extrapolation).
 - [ ] **Unconditional** preemption + `--resume auto` drill passes on cluster: clean exit `0`, zero skipped/duplicated steps, finite weights, and checkpoint metadata valid.
 
+### Post-Pilot Diagnostic — Latent Reasoning Trajectory Check (`arXiv:2610.18127`) *(run immediately after `pilot_150m` finishes)*
+
+- [ ] Lightweight, read-only diagnostic on the finished `pilot_150m` checkpoint (no training, no change to the frozen baseline): log **per-iteration top-1 token flip rates** and **accuracy across `r = 1..32`** on held-out val (`data/pilot_mix_shards/val_0000.bin`) to check whether the Core improves steadily with depth or degrades past the early iterations.
+  - The same study reports that post-hoc confidence/KL readouts match or beat learned exit gates, which supports the locked `halting_probe="coda"` choice (see 7D's learned-exit-gate caveat).
+  - Feed the result into Phase 6 depth settings (`r_mean`, `r_max`, Delayed Mixed Depth) and 7D `r_min` / `tau` calibration.
+
 ## Phase 6 — 1.1B Pretraining & Mid-Training (`configs/prod_1b.yaml`)
 
 **Compute Budget & Config Reconciliation**
@@ -55,6 +61,9 @@
 - [ ] Expand decontamination (`src/looped_tf/decontaminate.py`, `configs/data_pilot_mix.yaml`): extend `SUPPORTED_BENCHMARKS` beyond `arc_challenge`, `hellaswag`, `gsm8k` to include **`MATH`** (and any additional Phase 7 eval sets, e.g., HumanEval/MBPP/MMLU), handle short items (`< 13` words), and invalidate/rebuild cached indexes whenever the benchmark list changes.
 - [ ] Add WSD LR schedule (`lr_schedule: "wsd"`: linear warmup → constant stable LR → configurable decay) in `src/looped_tf/config.py` and `scripts/train.py` (enables pause/eval/budget extension or MoE upcycling).
 - [ ] Optimizer scaling (`src/looped_tf/optim.py`): keep verified **RMS-matching LR scale `0.5 · √max(rows, cols)`** with decoupled weight decay (already implemented and validated in `docs/OPTIMIZATION_LOG.md` Iter 5: `val_ppl_r32` `392.90 → 376.68`; do **not** revert to Moonlight's `0.2 · √max(A, B)` or raise to `1.0` which overshot `+16.47` PPL).
+- [ ] **MeqMuon optimizer bake-off (`arXiv:2609.35701`, optional, post-pilot, before launching `configs/prod_1b.yaml`)**: evaluate **MeqMuon** (Matrix-Equilibrating Muon) as an opt-in `optim.py` candidate against the current Hybrid Muon + AdamW, targeting faster convergence and smaller FSDP optimizer state by eliminating second-moment state.
+  - Opt-in only (e.g. a new `optimizer` enum value); the default stays the verified quintic NS5 + RMS scale `0.5 · √max(rows, cols)` (`AGENTS.md` Section 6).
+  - Gate: at matched tokens (`scripts/ablate_local.py` scale), equal or lower `val_ppl_r32`, measured optimizer-state bytes/GPU and tok/s, 2-rank FSDP parity within `1e-4`, sharded DCP resume, and `_ADAMW_ONLY_TOKENS` routing unchanged.
 - [ ] **QK-Norm gain clipping safeguard** (`src/looped_tf/optim.py`, `src/looped_tf/attention.py`): both `pilot_150m.yaml` and `prod_1b.yaml` enable `use_qk_norm: true` (`RMSNorm(head_dim)` before RoPE/SDPA), so rescaling `W_q^h`/`W_k^h` (vanilla MuonClip/QK-Clip) is **cancelled out by QK-Norm** and ineffective. If attention logit spikes appear at `r_mean=32`, clip/rescale the **QK-Norm learnable gain weights** (`q_norm.weight`, `k_norm.weight`) instead. Note the **SDPA visibility constraint**: fused FlashAttention/SDPA does not expose per-head max attention logits `S_max^h`, so monitoring requires either a periodic diagnostic eager/math attention pass or a custom Triton kernel returning `lse`/max logits.
 - [ ] Build Stage-1 & Stage-2 token shards on HPC (FineWeb-Edu, StarCoderData / The Stack v2, FineMath, Cosmopedia v2; Stage 2: `OpenR1-Math-220k`, `OpenThoughts3`, `Python-Edu`).
   - **Source access caveat**: **The Stack v2** and **Python-Edu** ship **Software Heritage (`blob_id`) file IDs**, NOT raw source text — fetch file contents from Software Heritage S3 (or a pre-materialized text mirror such as `starcoderdata` / `the-stack-smol-xl`) before running `scripts/prepare_data.py`, rather than assuming direct `hf:` text streaming.
@@ -136,6 +145,10 @@
   - **KV-cache correctness**: shallow-draft Core K/V must never persist as target-depth state. The verify pass overwrites the K/V of accepted positions at target depth, and rejected positions are rolled back (truncate sequence position / discard scratch, e.g. via `CopyOnExitCache` scratch + `commit_exit` or a separate draft cache), with `reset()` clearing any added scratch.
   - **Parity caveat**: verification is a multi-token (`q > 1`) pass, while `CDBStreamingEngine` prefills one token at a time *because* batched prefill broke bit-exact CDB greedy parity. Exact parity is therefore defined against **fixed-depth target-`r` decode using the same verify kernel path**, and any fp drift versus per-token decode must be measured and reported, not tolerated silently.
 
+- [ ] **LoopFold (`arXiv:2610.35556`, post-pilot, only if deep-loop decode latency is still a bottleneck)**: batched predictor/corrector parallelization across recurrent depths (reported up to `46%` decode latency reduction vs. sequential looping), evaluated alongside Self-Speculative Decoding.
+  - Opt-in flag only; defaults stay `kv_cache_mode="recycled"` + `halting_probe="coda"` and the CDB path is untouched.
+  - Same parity contract as self-speculative decoding: define exactness against fixed-depth target-`r` decode, measure and report any fp drift, leave no stale Core K/V, and keep `bench_cdb.py --verify` passing.
+
 **Acceptance Gate**
 - [ ] `tests/test_speculative.py`: greedy self-speculative output is token-identical to non-speculative fixed-depth target-`r` decode on fp32 CPU (and bf16 CUDA where available); rejected drafts leave no stale K/V; the sampling path matches the target distribution in a seeded statistical test; flag off ⇒ bit-identical to current serving.
 - [ ] Benchmark (`scripts/bench_cdb.py` or a new `scripts/bench_speculative.py`): **`≥ ~1.7×` batch-1 decode tok/s** versus fixed-depth target-`r` decode at exact greedy parity, reporting draft acceptance rate per domain (math/code/prose); `bench_cdb.py --verify` still passes.
@@ -160,6 +173,10 @@
 - [ ] On-policy depth distillation: closes the shallow-vs-deep gap by `≥ 50%` at `r = r_min` (and reports every ladder rung) on held-out `gsm8k`/`MATH`, with `r = 32` accuracy regressing `≤ 1.0 pp` and the abstention, malformed-output, and tool-use gates from Phase 7 still passing. `tests/test_distill_depth.py`: chunked KL matches a dense reference, student rollouts are generated at the student depth, teacher is frozen (no grads), and a 2-step offline tiny-model smoke test passes.
 - [ ] Distillation: off-policy distilled dataset passes decontamination + verifier filters; student SFT/RLVR gains `≥ +3 pp` on target held-out math/code benchmarks over Phase 7 baseline without regressing abstention/tool-use gates.
 - [ ] MoE upcycling: offline unit test verifies router routing to AdamW, exact total/active param counts, and load-balancing loss; continued pretraining beats Phase 6 dense WSD checkpoint on held-out val PPL at matched tokens (with balanced expert utilization and no router collapse).
+
+## Future v2 Architecture Backlog *(ideas only — not scheduled, not part of v1 phases)*
+
+- [ ] **Recurrent Looped Transformer (RLT, `arXiv:2610.07591`)**: chunked causal encoder / recurrent decoder feedback (`B = 4`). Logged strictly as a v2 idea, only if we ever explore **cross-token recurrence** beyond per-token depth looping. It changes the token-parallel causal training contract, so it would need its own design review against flat-VRAM TBPTT and the Frozen Invariants. Not to be confused with the Rectified Looped Transformer listed under Literature Rejections in `AGENTS.md` Section 6.
 
 ## Agent Operating Rules
 
