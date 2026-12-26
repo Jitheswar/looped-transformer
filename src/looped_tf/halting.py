@@ -444,7 +444,9 @@ class ContinuousDepthBatcher:
         use_kl = self.tau > 0.0
         cache_needs_commit = bool(cache is not None and getattr(cache, "needs_commit", True))
         is_exact_depth_cache = isinstance(cache, ExactDepthCache)
-        has_step_emb = self.model.step_emb is not None
+        has_step_emb = (
+            self.model.step_emb is not None or getattr(self.model, "loop_cond", None) is not None
+        )
 
         # Defer [1, V] output allocation when single-request Coda probe can return its logits directly.
         if n_total == 1 and reuse_coda_probe:

@@ -12,7 +12,9 @@ from torch import Tensor
 
 from .config import TrainConfig
 
-_ADAMW_ONLY_TOKENS = ("tok_emb", "lm_head", "step_emb")
+# `delta_gate` / `loop_cond` (Dory 2.0 gates + zero-init low-rank conditioning) stay on AdamW:
+# they are small gating/conditioning maps, not hidden-state projections.
+_ADAMW_ONLY_TOKENS = ("tok_emb", "lm_head", "step_emb", "delta_gate", "loop_cond")
 
 
 def _clean_param_name(name: str) -> str:

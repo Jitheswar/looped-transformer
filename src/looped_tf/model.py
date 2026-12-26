@@ -325,6 +325,61 @@ class MTPHead(nn.Module):
         return self.block(fused, rope=rope, position_ids=position_ids, attn_mask=attn_mask)
 
 
+class LoopConditioner(nn.Module):
+    """Zero-initialized low-rank conditioning on loop index `i` (1-indexed) and budget `R`.
+
+    Features are a precomputed non-persistent table `[r_max + 1, r_max + 1, F]` of sinusoidal
+    encodings of `i` and `R` plus `i / R` and log-scaled `i`, `R`. Indexing it with Python
+    ints in eager mode adds no host sync and no Dynamo guards. `up` is zero-initialized, so the
+    conditioned model is exactly the unconditioned model at step 0.
+    """
+
+    def __init__(self, config: LoopedTransformerConfig) -> None:
+        super().__init__()
+        self.r_max = int(config.r_max)
+        n_freq = int(config.loop_cond_num_freqs)
+        self.feat_dim = 4 * n_freq + 3
+        idx = torch.arange(self.r_max + 1, dtype=torch.float64)
+        max_period = 4.0 * max(2, self.r_max)
+        periods = torch.logspace(
+            math.log10(2.0), math.log10(max_period), n_freq, dtype=torch.float64
+        )
+        omega = 2.0 * math.pi / periods
+
+        def _enc(x: Tensor) -> Tensor:
+            ang = x[:, None] * omega[None, :]
+            return torch.cat([ang.sin(), ang.cos()], dim=-1)
+
+        enc = _enc(idx)  # [r_max + 1, 2F]
+        i_grid = idx[:, None].expand(-1, self.r_max + 1)
+        r_grid = idx[None, :].expand(self.r_max + 1, -1)
+        log_norm = math.log1p(self.r_max)
+        table = torch.cat(
+            [
+                enc[:, None, :].expand(-1, self.r_max + 1, -1),
+                enc[None, :, :].expand(self.r_max + 1, -1, -1),
+                (i_grid / r_grid.clamp(min=1.0)).clamp(max=1.0)[..., None],
+                (torch.log1p(i_grid) / log_norm)[..., None],
+                (torch.log1p(r_grid) / log_norm)[..., None],
+            ],
+            dim=-1,
+        )
+        self.register_buffer("feat_table", table.float(), persistent=False)
+        self.down = nn.Linear(self.feat_dim, int(config.loop_cond_rank), bias=True)
+        self.up = nn.Linear(int(config.loop_cond_rank), config.d_model, bias=False)
+
+    def forward(self, loop_idx: int | Tensor, loop_budget: int) -> Tensor:
+        """Return conditioning `[D]` (int `loop_idx`) or `[B, D]` (1D tensor `loop_idx`)."""
+        r_b = max(1, min(int(loop_budget), self.r_max))
+        if isinstance(loop_idx, Tensor):
+            feats = self.feat_table[:, r_b].index_select(
+                0, loop_idx.to(device=self.feat_table.device, dtype=torch.long).clamp(1, self.r_max)
+            )
+        else:
+            feats = self.feat_table[max(1, min(int(loop_idx), self.r_max)), r_b]
+        return self.up(F.silu(self.down(feats.to(self.down.weight.dtype))))
+
+
 class PreludeCoreCodaLM(nn.Module):
     """Prelude-Core-Coda Looped Transformer.
 
@@ -371,6 +426,19 @@ class PreludeCoreCodaLM(nn.Module):
         )
         self.mtp_head: MTPHead | None = MTPHead(config) if config.use_mtp else None
 
+        # Dory 2.0 opt-in recurrence upgrades (absent => identical parameters/state_dict to main).
+        # Built under a forked CPU RNG (and initialized last in `_init_weights`) so enabling them
+        # leaves every shared weight bit-identical to a flags-off model with the same seed.
+        with torch.random.fork_rng(devices=[]):
+            self.delta_gate: nn.Linear | None = (
+                nn.Linear(2 * d, d, bias=True) if config.use_adaptive_delta else None
+            )
+            self.loop_cond: LoopConditioner | None = (
+                LoopConditioner(config) if config.use_loop_conditioning else None
+            )
+        # Optional diagnostics sink: when a list, core steps append detached mean(beta_i).
+        self._delta_stats: list[Tensor] | None = None
+
         self._init_weights()
 
         if config.tie_word_embeddings:
@@ -394,6 +462,8 @@ class PreludeCoreCodaLM(nn.Module):
         for block in self.prelude:
             block.compile(mode=mode)
         self.adapter.compile(mode=mode)
+        if self.delta_gate is not None:
+            self.delta_gate.compile(mode=mode)
         for block in self.core:
             block.compile(mode=mode)
         if self.stateloop is not None:
@@ -410,7 +480,15 @@ class PreludeCoreCodaLM(nn.Module):
         total_layers = max(1, self.config.total_physical_layers)
         residual_scale = 1.0 / math.sqrt(2.0 * total_layers)
 
+        dory_ids = {
+            id(m)
+            for root in (getattr(self, "delta_gate", None), getattr(self, "loop_cond", None))
+            if root is not None
+            for m in root.modules()
+        }
         for module in self.modules():
+            if id(module) in dory_ids:
+                continue
             if isinstance(module, nn.Linear):
                 nn.init.normal_(module.weight, mean=0.0, std=0.02)
                 if module.bias is not None:
@@ -461,6 +539,22 @@ class PreludeCoreCodaLM(nn.Module):
             nn.init.normal_(
                 self.mtp_head.block.mlp.down_proj.weight, mean=0.0, std=0.02 * residual_scale
             )
+
+        # Dory 2.0 params are initialized last so every shared weight draws the same RNG stream
+        # as a flags-off model with the same seed (controlled A/B bake-offs).
+        if self.delta_gate is not None:
+            # beta_0 = sigmoid(bias) per channel (~0.95 at bias=3.0): near the plain s_i = core(s)
+            # update at init while keeping a non-saturated sigmoid gradient.
+            nn.init.zeros_(self.delta_gate.weight)
+            nn.init.constant_(self.delta_gate.bias, self.config.adaptive_delta_init_bias)
+
+        if self.loop_cond is not None:
+            with torch.random.fork_rng(devices=[]):  # do not advance the global RNG stream
+                nn.init.normal_(
+                    self.loop_cond.down.weight, mean=0.0, std=1.0 / math.sqrt(self.loop_cond.feat_dim)
+                )
+            nn.init.zeros_(self.loop_cond.down.bias)
+            nn.init.zeros_(self.loop_cond.up.weight)  # exact identity at step 0
 
     def init_recurrent_state(
         self,
@@ -525,8 +619,13 @@ class PreludeCoreCodaLM(nn.Module):
         attn_mask: Tensor | None = None,
         kv_cache: BaseLoopedKVCache | None = None,
         cache_slot_indices: Tensor | None = None,
+        loop_budget: int | None = None,
     ) -> tuple[Tensor, Tensor | None]:
-        """Execute one recurrent Core iteration, returning `(s_next, loop_state_next)`."""
+        """Execute one recurrent Core iteration, returning `(s_next, loop_state_next)`.
+
+        `step_idx` is the 0-indexed loop step; `loop_budget` is the target loop count `R`
+        used by optional loop conditioning (defaults to `config.r_max`, e.g. under CDB).
+        """
         if (
             position_ids is not None
             and self._compiled_mode is not None
@@ -556,6 +655,21 @@ class PreludeCoreCodaLM(nn.Module):
                 clamped_idx = max(0, min(int(step_idx), max_idx))
                 idx_t = torch.tensor(clamped_idx, device=s_in.device, dtype=torch.long)
                 s_in = s_in + self.step_emb(idx_t)
+        if self.loop_cond is not None:
+            budget = self.config.r_max if loop_budget is None else int(loop_budget)
+            if isinstance(step_idx, Tensor):
+                if step_idx.ndim == 0:
+                    cond = self.loop_cond(step_idx.reshape(1) + 1, budget)
+                elif step_idx.ndim == 1 and step_idx.shape[0] == s_in.shape[0]:
+                    cond = self.loop_cond(step_idx + 1, budget).unsqueeze(1)
+                else:
+                    raise ValueError(
+                        f"Tensor step_idx must be scalar or 1D of shape ({s_in.shape[0]},), "
+                        f"got shape {tuple(step_idx.shape)}"
+                    )
+            else:
+                cond = self.loop_cond(int(step_idx) + 1, budget)
+            s_in = s_in + cond.to(s_in.dtype)
 
         x = s_in
         base_layer = self.config.prelude_layers
@@ -596,11 +710,25 @@ class PreludeCoreCodaLM(nn.Module):
                     cache_slot_indices=cache_slot_indices,
                 )
 
+        mem_next: Tensor | None = None
         if self.stateloop is not None:
             mem = self.init_loop_state(e) if loop_state is None else loop_state
             assert mem is not None
-            return self.stateloop(x, mem)
-        return x, None
+            x, mem_next = self.stateloop(x, mem)
+        if self.delta_gate is not None:
+            x = self._adaptive_delta_update(s, x)
+        return x, mem_next
+
+    def _adaptive_delta_update(self, s_prev: Tensor, revision: Tensor) -> Tensor:
+        """Dory 2.0 Adaptive-Delta: `s_i = s_{i-1} + sigmoid(W[s_{i-1}, r_i] + b) * (r_i - s_{i-1})`."""
+        assert self.delta_gate is not None
+        s_p = s_prev.to(revision.dtype)
+        gate = self.delta_gate(torch.cat([s_p, revision], dim=-1))
+        beta = torch.sigmoid(gate.float())
+        if self._delta_stats is not None:
+            self._delta_stats.append(beta.detach().mean())
+        s_pf = s_p.float()
+        return (s_pf + beta * (revision.float() - s_pf)).to(revision.dtype)
 
     def core_step(
         self,
@@ -611,6 +739,7 @@ class PreludeCoreCodaLM(nn.Module):
         attn_mask: Tensor | None = None,
         kv_cache: BaseLoopedKVCache | None = None,
         cache_slot_indices: Tensor | None = None,
+        loop_budget: int | None = None,
     ) -> Tensor:
         """Execute one recurrent iteration of the weight-shared Core with mandatory `e` injection."""
         s_next, _ = self.core_step_stateful(
@@ -622,6 +751,7 @@ class PreludeCoreCodaLM(nn.Module):
             attn_mask=attn_mask,
             kv_cache=kv_cache,
             cache_slot_indices=cache_slot_indices,
+            loop_budget=loop_budget,
         )
         return s_next
 
@@ -746,6 +876,7 @@ class PreludeCoreCodaLM(nn.Module):
                             attn_mask=attn_mask,
                             kv_cache=kv_cache,
                             cache_slot_indices=cache_slot_indices,
+                            loop_budget=r,
                         )
                         if trajectory is not None:
                             trajectory.append(s_warm.detach())
@@ -764,6 +895,7 @@ class PreludeCoreCodaLM(nn.Module):
                     attn_mask=attn_mask,
                     kv_cache=kv_cache,
                     cache_slot_indices=cache_slot_indices,
+                    loop_budget=r,
                 )
                 if trajectory is not None:
                     trajectory.append(s)
@@ -780,6 +912,7 @@ class PreludeCoreCodaLM(nn.Module):
                     attn_mask=attn_mask,
                     kv_cache=kv_cache,
                     cache_slot_indices=cache_slot_indices,
+                    loop_budget=r,
                 )
                 if trajectory is not None:
                     trajectory.append(s)
@@ -914,6 +1047,8 @@ class PreludeCoreCodaLM(nn.Module):
             return qkv + o_proj + attn_qk_av + attn_gate + mlp
 
         adapter_flops = 2 * b * t * (2 * d) * d
+        if cfg.use_adaptive_delta:
+            adapter_flops += 2 * b * t * (2 * d) * d + 4 * b * t * d
         stateloop_flops = 0
         if cfg.use_stateloop:
             d_s = max(16, int(round(d * cfg.stateloop_dim_ratio)))

@@ -94,6 +94,14 @@ class LoopedTransformerConfig:
     mtp_loss_weight: float = 0.3
     init_state_scale: float = 1.0
     core_norm_post_init_scale: float = 0.02
+    # Dory 2.0 Adaptive-Delta loop update: s_i = s_{i-1} + beta_i * (core(s_{i-1}) - s_{i-1}),
+    # beta_i = sigmoid(Linear([s_{i-1}, core_out])). Off by default (backward compatible).
+    use_adaptive_delta: bool = False
+    adaptive_delta_init_bias: float = 3.0
+    # Dory 2.0 zero-init loop conditioning on (loop index i, loop budget R). Off by default.
+    use_loop_conditioning: bool = False
+    loop_cond_rank: int = 32
+    loop_cond_num_freqs: int = 8
 
     # Recurrence & TBPTT
     r_min: int = 1
@@ -126,6 +134,8 @@ class LoopedTransformerConfig:
             "default_r",
             "k_bptt",
             "cdb_min_batch",
+            "loop_cond_rank",
+            "loop_cond_num_freqs",
         ):
             _require_int(_iname, getattr(self, _iname))
         for _bname in (
@@ -135,6 +145,8 @@ class LoopedTransformerConfig:
             "use_gated_attn",
             "use_stateloop",
             "use_mtp",
+            "use_adaptive_delta",
+            "use_loop_conditioning",
         ):
             _require_bool(_bname, getattr(self, _bname))
         if self.vocab_size <= 0:
@@ -174,8 +186,13 @@ class LoopedTransformerConfig:
             "r_sigma",
             "aux_depth_loss_weight",
             "halting_tau",
+            "adaptive_delta_init_bias",
         ):
             _require_float(_fname, getattr(self, _fname))
+        if self.loop_cond_rank < 1:
+            raise ValueError(f"loop_cond_rank must be >= 1, got {self.loop_cond_rank}")
+        if self.loop_cond_num_freqs < 1:
+            raise ValueError(f"loop_cond_num_freqs must be >= 1, got {self.loop_cond_num_freqs}")
         if self.rope_theta <= 0.0:
             raise ValueError(f"rope_theta must be > 0, got {self.rope_theta}")
         if self.rms_norm_eps <= 0.0:

@@ -754,3 +754,305 @@ def test_all_gather_1d_shards_empty_bf16_and_cached_lens(tmp_path: Path) -> None
     assert all(p.exitcode == 0 for p in procs), f"Worker failed: {[p.exitcode for p in procs]}"
     res = torch.load(out_file, map_location="cpu", weights_only=False)
     assert res["ok"] is True and res["lens"] == [2, 0]
+
+
+# ---- Dory 2.0: Adaptive-Delta loop update + zero-init loop conditioning ----
+
+_DORY_FLAGS = dict(use_adaptive_delta=True, use_loop_conditioning=True, loop_cond_rank=8)
+
+
+def _randomize_dory_params(model: PreludeCoreCodaLM, seed: int = 5) -> None:
+    g = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if name.startswith(("delta_gate.", "loop_cond.")):
+                p.add_(0.05 * torch.randn(p.shape, generator=g).to(device=p.device, dtype=p.dtype))
+
+
+def test_dory_flags_default_off_and_state_dict_unchanged() -> None:
+    cfg = _base_cfg()
+    assert cfg.use_adaptive_delta is False and cfg.use_loop_conditioning is False
+    model = PreludeCoreCodaLM(cfg)
+    assert model.delta_gate is None and model.loop_cond is None
+    assert not any(k.startswith(("delta_gate", "loop_cond")) for k in model.state_dict())
+    dory = PreludeCoreCodaLM(_base_cfg(**_DORY_FLAGS))
+    extra = set(dory.state_dict()) - set(model.state_dict())
+    assert extra == {"delta_gate.weight", "delta_gate.bias", "loop_cond.down.weight", "loop_cond.down.bias", "loop_cond.up.weight"}
+    # Feature table is a non-persistent buffer (never checkpointed).
+    assert "loop_cond.feat_table" not in dory.state_dict()
+
+
+def test_dory_flags_do_not_perturb_shared_init_or_rng_stream() -> None:
+    kw = dict(use_mtp=True, use_qk_norm=True, use_gated_attn=True)
+    torch.manual_seed(0)
+    base = PreludeCoreCodaLM(_base_cfg(**kw))
+    after_base = torch.rand(4)
+    torch.manual_seed(0)
+    dory = PreludeCoreCodaLM(_base_cfg(**kw, **_DORY_FLAGS))
+    after_dory = torch.rand(4)
+    sd_b, sd_d = base.state_dict(), dory.state_dict()
+    assert [k for k in sd_b if not torch.equal(sd_b[k], sd_d[k])] == []
+    assert torch.equal(after_base, after_dory)
+
+
+@pytest.mark.parametrize("r", [1, 4, 9])
+def test_loop_conditioning_zero_init_is_exact_identity(r: int) -> None:
+    torch.manual_seed(0)
+    base = PreludeCoreCodaLM(_base_cfg()).eval()
+    cond = PreludeCoreCodaLM(_base_cfg(use_loop_conditioning=True, loop_cond_rank=8)).eval()
+    missing, unexpected = cond.load_state_dict(base.state_dict(), strict=False)
+    assert not unexpected and set(missing) == {"loop_cond.down.weight", "loop_cond.down.bias", "loop_cond.up.weight"}
+    assert torch.count_nonzero(cond.loop_cond.up.weight) == 0
+    x = torch.randint(0, 256, (2, 12))
+    with torch.no_grad():
+        e = base.run_prelude(x)
+        s0 = base.init_recurrent_state(e, generator=torch.Generator().manual_seed(1))
+        assert torch.equal(base(x, num_steps=r, init_state=s0).logits, cond(x, num_steps=r, init_state=s0).logits)
+
+
+def test_adaptive_delta_saturated_gate_recovers_plain_update() -> None:
+    torch.manual_seed(0)
+    base = PreludeCoreCodaLM(_base_cfg()).eval()
+    ad = PreludeCoreCodaLM(_base_cfg(use_adaptive_delta=True, adaptive_delta_init_bias=40.0)).eval()
+    ad.load_state_dict(base.state_dict(), strict=False)
+    x = torch.randint(0, 256, (2, 12))
+    with torch.no_grad():
+        e = base.run_prelude(x)
+        s0 = base.init_recurrent_state(e, generator=torch.Generator().manual_seed(1))
+        ref = base(x, num_steps=6, init_state=s0).logits
+        got = ad(x, num_steps=6, init_state=s0).logits
+    assert torch.allclose(ref, got, atol=1.0e-5, rtol=0.0)
+
+
+def test_adaptive_delta_beta_init_and_stats() -> None:
+    cfg = _base_cfg(**_DORY_FLAGS)
+    model = PreludeCoreCodaLM(cfg).eval()
+    model._delta_stats = []
+    x = torch.randint(0, 256, (2, 12))
+    with torch.no_grad():
+        model(x, num_steps=5)
+    model_stats = [float(v) for v in model._delta_stats]
+    model._delta_stats = None
+    assert len(model_stats) == 5
+    expected = float(torch.sigmoid(torch.tensor(cfg.adaptive_delta_init_bias)))
+    assert all(abs(b - expected) < 1.0e-6 for b in model_stats)
+
+
+def test_dory_gradient_flow_through_beta_and_conditioning() -> None:
+    torch.manual_seed(0)
+    cfg = _base_cfg(**_DORY_FLAGS)
+    model = PreludeCoreCodaLM(cfg).train()
+    opt = build_optimizer(model, TrainConfig(optimizer="muon", lr=1.0e-3, weight_decay=0.1))
+    x = torch.randint(0, cfg.vocab_size, (2, 16))
+    y = torch.randint(0, cfg.vocab_size, (2, 16))
+
+    def _grad(name: str) -> torch.Tensor:
+        g = dict(model.named_parameters())[name].grad
+        assert g is not None, f"no grad for {name}"
+        assert torch.isfinite(g).all(), f"non-finite grad for {name}"
+        return g
+
+    out = tbptt_forward_and_loss(model, x, y, cfg, num_steps=6, k_bptt=4)
+    out.loss.backward()
+    for name in ("delta_gate.weight", "delta_gate.bias", "loop_cond.up.weight"):
+        assert _grad(name).abs().sum() > 0, f"zero grad for {name}"
+    # Zero-init `up` blocks the gradient into `down` at step 0 only.
+    assert _grad("loop_cond.down.weight").abs().sum() == 0
+    opt.step()
+    opt.zero_grad(set_to_none=True)
+    out = tbptt_forward_and_loss(model, x, y, cfg, num_steps=6, k_bptt=4)
+    out.loss.backward()
+    assert _grad("loop_cond.down.weight").abs().sum() > 0
+    assert torch.count_nonzero(model.loop_cond.up.weight) > 0
+
+
+def test_dory_params_route_to_adamw_not_muon() -> None:
+    model = PreludeCoreCodaLM(_base_cfg(**_DORY_FLAGS)).train()
+    opt = build_optimizer(model, TrainConfig(optimizer="muon", lr=3.0e-4, weight_decay=0.1))
+    assert isinstance(opt, HybridMuonAdamW)
+    muon_ids = {id(p) for p in opt.param_groups[0]["params"]}
+    by_id = {id(p): n for n, p in model.named_parameters()}
+    dory = {n: p for n, p in model.named_parameters() if n.startswith(("delta_gate.", "loop_cond."))}
+    assert dory and not any(id(p) in muon_ids for p in dory.values())
+    for group in opt.param_groups[1:]:
+        for p in group["params"]:
+            name = by_id[id(p)]
+            if name in dory and p.ndim == 1:
+                assert group["weight_decay"] == 0.0, f"1D {name} must not be decayed"
+    # Existing 2D hidden projections still use Muon.
+    assert id(model.adapter.weight) in muon_ids
+    assert id(model.core[0].attn.q_proj.weight) in muon_ids
+
+
+def test_dory_compile_zero_recompiles_and_graph_breaks() -> None:
+    cfg = _base_cfg(**_DORY_FLAGS, use_qk_norm=True, use_gated_attn=True, use_mtp=True)
+    _assert_zero_recompiles(cfg)
+    breaks = sum(torch._dynamo.utils.counters["graph_break"].values())
+    assert breaks == 0, f"Unexpected graph breaks: {dict(torch._dynamo.utils.counters['graph_break'])}"
+
+
+def _dory_cached_logits(model, x, s0, r: int, mode: str) -> torch.Tensor:
+    cfg = model.config
+    device = x.device
+    cache = create_kv_cache(cfg, batch_size=x.shape[0], max_seq_len=64, device=device, dtype=torch.float32, num_steps=r, mode=mode)
+    chunks = []
+    for t in range(x.shape[1]):
+        pos = torch.tensor([t], device=device, dtype=torch.long)
+        out = model(x[:, t : t + 1], num_steps=r, position_ids=pos, kv_cache=cache, init_state=s0[:, t : t + 1, :])
+        cache.commit_exit(position_ids=pos)
+        chunks.append(out.logits)
+    return torch.cat(chunks, dim=1)
+
+
+@pytest.mark.parametrize(
+    ("mode", "r", "ref_mode"),
+    [("recycled", 1, None), ("exact_depth", 4, None), ("copy_on_exit", 4, "recycled")],
+)
+def test_dory_kv_cache_parity_fp32(mode: str, r: int, ref_mode: str | None) -> None:
+    """Same parity contracts as the baseline: uncached == recycled (r=1) == exact_depth (any r),
+    and recycled == copy_on_exit at r > 1."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    cfg = _base_cfg(**_DORY_FLAGS)
+    torch.manual_seed(42)
+    model = PreludeCoreCodaLM(cfg).eval()
+    _randomize_dory_params(model)
+    model = model.to(device=device, dtype=torch.float32)
+    x = torch.randint(0, cfg.vocab_size, (2, 12), device=device)
+    with torch.no_grad():
+        e = model.run_prelude(x)
+        s0 = model.init_recurrent_state(e, generator=torch.Generator(device=device).manual_seed(9))
+        if ref_mode is None:
+            ref = model(x, num_steps=r, init_state=s0).logits
+        else:
+            ref = _dory_cached_logits(model, x, s0, r, ref_mode)
+        got = _dory_cached_logits(model, x, s0, r, mode)
+    max_diff = float((ref - got).abs().max())
+    assert max_diff <= 1.0e-4, f"{mode} vs {ref_mode or 'uncached'} parity failed at r={r}: {max_diff:.3e}"
+
+
+def test_dory_cdb_ragged_depths_and_safetensors(tmp_path: Path) -> None:
+    cfg = _base_cfg(**_DORY_FLAGS)
+    torch.manual_seed(3)
+    model = PreludeCoreCodaLM(cfg).eval()
+    _randomize_dory_params(model)
+    _assert_safetensors_roundtrip_model(model, tmp_path)
+
+    tokens = torch.randint(0, cfg.vocab_size, (6,)).tolist()
+
+    def _run(slots: int):
+        reqs = [
+            CDBRequest(request_id=i, token_id=t, init_generator=torch.Generator().manual_seed(100 + i))
+            for i, t in enumerate(tokens)
+        ]
+        batcher = ContinuousDepthBatcher(model, max_active_slots=slots, min_stage_batch=1, tau=1.0e-3, r_min=1, r_max=8)
+        return batcher.run(reqs)
+
+    # Staggered refills put rows at different loop depths in the same Core batch (per-row
+    # loop-conditioning indices); results must match strictly sequential single-slot CDB.
+    ragged = _run(3)
+    single = _run(1)
+    assert ragged.padded_core_slots == 0
+    assert torch.isfinite(ragged.logits).all()
+    assert torch.equal(ragged.exit_depths.cpu(), single.exit_depths.cpu())
+    assert torch.allclose(ragged.logits, single.logits, atol=1.0e-4, rtol=0.0)
+
+
+def _assert_safetensors_roundtrip_model(model: PreludeCoreCodaLM, tmp_path: Path) -> None:
+    ckpt = tmp_path / "dory_ckpt"
+    model.save_pretrained(ckpt)
+    reloaded = PreludeCoreCodaLM.from_pretrained(ckpt).eval()
+    assert reloaded.config.use_adaptive_delta and reloaded.config.use_loop_conditioning
+    x = torch.randint(0, model.config.vocab_size, (2, 12))
+    with torch.no_grad():
+        e = model.run_prelude(x)
+        s0 = model.init_recurrent_state(e, generator=torch.Generator().manual_seed(3))
+        assert torch.equal(model(x, num_steps=5, init_state=s0).logits, reloaded(x, num_steps=5, init_state=s0).logits)
+
+
+def _dory_fsdp_dcp_worker(rank: int, world_size: int, port: int, ckpt_root_str: str, out_file: str) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    try:
+        device = torch.device("cuda", 0)
+        torch.cuda.set_device(device)
+        cfg = _base_cfg(use_gated_attn=True, use_mtp=True, **_DORY_FLAGS)
+        train_cfg = TrainConfig(optimizer="muon", lr=1.0e-3, weight_decay=0.1)
+        global_bsz = 4
+        local_bsz = global_bsz // world_size
+        sl = slice(rank * local_bsz, (rank + 1) * local_bsz)
+
+        def _batch(step: int):
+            g = torch.Generator().manual_seed(500 + step)
+            x = torch.randint(0, cfg.vocab_size, (global_bsz, 16), generator=g)
+            y = torch.randint(0, cfg.vocab_size, (global_bsz, 16), generator=g)
+            s0 = torch.randn(global_bsz, 16, cfg.d_model, generator=g)
+            return x[sl].to(device), y[sl].to(device), s0[sl].to(device)
+
+        def _build(seed: int):
+            torch.manual_seed(seed)
+            torch.cuda.manual_seed_all(seed)
+            base = PreludeCoreCodaLM(cfg).to(device=device).float().train()
+            orig_shapes = {n: tuple(p.shape) for n, p in base.named_parameters()}
+            fsdp = FSDP(
+                base,
+                auto_wrap_policy=ModuleWrapPolicy({TransformerBlock}),
+                device_id=device,
+                use_orig_params=True,
+            )
+            opt = build_optimizer(fsdp, train_cfg, orig_shapes=orig_shapes)
+            return fsdp, opt
+
+        def _run_steps(m, o, steps: range) -> list[float]:
+            losses: list[float] = []
+            for s in steps:
+                x_l, y_l, s0_l = _batch(s)
+                o.zero_grad(set_to_none=True)
+                out = tbptt_forward_and_loss(m, x_l, y_l, cfg, num_steps=5, k_bptt=4, init_state=s0_l)
+                out.loss.backward()
+                o.step()
+                l_mean = out.loss.detach().float().cpu().clone()
+                dist.all_reduce(l_mean, op=dist.ReduceOp.SUM)
+                l_mean.div_(world_size)
+                losses.append(float(l_mean.item()))
+            return losses
+
+        m_ref, o_ref = _build(21)
+        ref_losses = _run_steps(m_ref, o_ref, range(4))
+        del m_ref, o_ref
+
+        m_run, o_run = _build(21)
+        _run_steps(m_run, o_run, range(2))
+        ckpt_root = Path(ckpt_root_str)
+        save_training_checkpoint(ckpt_root, step=2, model=m_run, optimizer=o_run, keep_last_n=2)
+        del m_run, o_run
+
+        m_res, o_res = _build(999)
+        loaded_step = load_training_checkpoint(ckpt_root, model=m_res, optimizer=o_res)
+        res_losses = _run_steps(m_res, o_res, range(2, 4))
+        del m_res, o_res
+
+        if rank == 0:
+            torch.save({"loaded_step": loaded_step, "ref_losses": ref_losses, "res_losses": res_losses}, out_file)
+        dist.barrier()
+    finally:
+        gc.collect()
+        dist.destroy_process_group()
+        gc.collect()
+
+
+def test_dory_muon_fsdp_dcp_checkpoint_resume(tmp_path: Path) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for FSDP")
+    port = _find_free_port()
+    ckpt_root = tmp_path / "dory_dcp"
+    out_file = tmp_path / "dory_dcp_res.pt"
+    mp.spawn(_dory_fsdp_dcp_worker, args=(2, port, str(ckpt_root), str(out_file)), nprocs=2, join=True)
+    res = torch.load(out_file, map_location="cpu", weights_only=True)
+    assert res["loaded_step"] == 2
+    assert (ckpt_root / "step_00000002" / "dcp" / ".metadata").is_file()
+    assert abs(res["res_losses"][-1] - res["ref_losses"][-1]) <= 1.0e-4, res
+
+
+def test_dory_fsdp_compile_step_zero_recompiles() -> None:
+    _assert_fsdp_step(_base_cfg(**_DORY_FLAGS))
