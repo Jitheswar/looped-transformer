@@ -39,6 +39,17 @@
   - Feed the result into Phase 6 depth settings (`r_mean`, `r_max`, Delayed Mixed Depth) and 7D `r_min` / `tau` calibration.
 - [ ] **Calibration vs. loop depth (`arXiv:2612.36998`, `scripts/eval_sweep.py`)**: add **ECE and Brier score vs. loop depth `r`** as a post-pilot eval metric, to measure whether extra recurrence improves self-assessment and calibration compared with longer explicit CoT. Report it per fixed depth and for CDB, with the training `r_max` stated (see Evaluation & Reporting Hygiene). This is a new metric to add later; `eval_sweep.py` does not compute it today.
 
+## Autonomous HPC Agent Decision Tree (Post-Pilot)
+
+> Locked execution order once `pilot_150m` finishes. Each step's phase gates, the Frozen Invariants, and every caveat in the linked items still apply; this order does not override them or any item marked as needing explicit approval.
+
+1. **Day-1 post-pilot diagnostics (`scripts/eval_sweep.py`)**: latent trajectory flip-rate check (`2610.18127`), ECE / Brier vs. `r` (`2612.36998`), and strict `r > r_max` extrapolation (`2611.35712`; `r > 64` for current configs).
+   - *If norms drift or accuracy degrades past early loops*: apply DeepLoop (`2607.13491`) first, then FPRM (`2606.18206`) or STARS (`2605.26733`), before scaling.
+2. **Zero-retraining serving (`serving.py`)**: benchmark Late Entry + Wake Verification (`2611.24576`) and TAPS (`2609.36653`) on the finished `pilot_150m` checkpoint; each must pass the exact-parity check against the fixed-depth path. Fall back to Self-Speculative Decoding / LoopFold (`2610.35556`) if decode latency is still a bottleneck.
+3. **Pre-`prod_1b` Core & optimizer bake-off**, in priority order: **OLT (`2612.24410`) → Rectified Looped Transformer (`2611.16265`) → Inkling 2 Mini Cross-Pass → Polyphase (`2612.39608`)**, all before retrying `feat/dory2-upgrades` (Adaptive-Delta). Optional `optim.py` bake-off: MeqMuon (`2609.35701`). Keep `halting_probe="coda"` locked.
+4. **Phase 7B RLVR (`scripts/rlvr.py`)**: baseline DAPO / Dr. GRPO (unpenalized CoT, fixed `r` per prompt group) → upgrade with **RLTT (`2602.10520`)** + Dory 2.0 difficulty-aware loop routing.
+5. **Phase 8 (post-RL & MoE)**: on-policy depth distillation (`r = 32` regression `≤ 1.0 pp` guard) → MoE sparse upcycling (use the Tying the Loop variant if VRAM / checkpoint size is tight).
+
 ## Phase 6 — 1.1B Pretraining & Mid-Training (`configs/prod_1b.yaml`)
 
 **Compute Budget & Config Reconciliation**
@@ -72,6 +83,8 @@
 - [ ] **MeqMuon optimizer bake-off (`arXiv:2609.35701`, optional, post-pilot, before launching `configs/prod_1b.yaml`)**: evaluate **MeqMuon** (Matrix-Equilibrating Muon) as an opt-in `optim.py` candidate against the current Hybrid Muon + AdamW, targeting faster convergence and smaller FSDP optimizer state by eliminating second-moment state.
   - Opt-in only (e.g. a new `optimizer` enum value); the default stays the verified quintic NS5 + RMS scale `0.5 · √max(rows, cols)` (`AGENTS.md` Section 6).
   - Gate: at matched tokens (`scripts/ablate_local.py` scale), equal or lower `val_ppl_r32`, measured optimizer-state bytes/GPU and tok/s, 2-rank FSDP parity within `1e-4`, sharded DCP resume, and `_ADAMW_ONLY_TOKENS` routing unchanged.
+- [ ] **Scaling stability — DeepLoop visit-aware residual scaling (`arXiv:2607.13491`, conditional)**: scale residual branches by total parameter visits (`r × L`) instead of the nominal layer count `L`. **Designated first-line fix** if scaling from `pilot_150m` to `prod_1b`, or pushing `r_max = 64`, triggers loss spikes or activation-norm drift; FPRM (`arXiv:2606.18206`) and STARS (`arXiv:2605.26733`) in the Post-Pilot Research Backlog are the next fallbacks.
+  - **Prior-result caveat**: `AGENTS.md` Section 6 records that scaling Core `norm_post` init by `core_layers * r_mean` (Iter 13) was flat / `+0.11` PPL and hurt depth gain on stable runs. Apply DeepLoop only when the trigger above fires, as an opt-in config change, and re-check depth gain (`val_ppl_r32 < val_ppl_r4`) and the extrapolation rule against the unscaled run.
 - [ ] **QK-Norm gain clipping safeguard** (`src/looped_tf/optim.py`, `src/looped_tf/attention.py`): both `pilot_150m.yaml` and `prod_1b.yaml` enable `use_qk_norm: true` (`RMSNorm(head_dim)` before RoPE/SDPA), so rescaling `W_q^h`/`W_k^h` (vanilla MuonClip/QK-Clip) is **cancelled out by QK-Norm** and ineffective. If attention logit spikes appear at `r_mean=32`, clip/rescale the **QK-Norm learnable gain weights** (`q_norm.weight`, `k_norm.weight`) instead. Note the **SDPA visibility constraint**: fused FlashAttention/SDPA does not expose per-head max attention logits `S_max^h`, so monitoring requires either a periodic diagnostic eager/math attention pass or a custom Triton kernel returning `lse`/max logits.
 - [ ] Build Stage-1 & Stage-2 token shards on HPC (FineWeb-Edu, StarCoderData / The Stack v2, FineMath, Cosmopedia v2; Stage 2: `OpenR1-Math-220k`, `OpenThoughts3`, `Python-Edu`).
   - **Source access caveat**: **The Stack v2** and **Python-Edu** ship **Software Heritage (`blob_id`) file IDs**, NOT raw source text — fetch file contents from Software Heritage S3 (or a pre-materialized text mirror such as `starcoderdata` / `the-stack-smol-xl`) before running `scripts/prepare_data.py`, rather than assuming direct `hf:` text streaming.
