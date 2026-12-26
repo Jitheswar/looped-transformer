@@ -168,6 +168,10 @@
   - **Cache caveat**: the default `RecycledFinalStateCache` keeps one Core slot per layer (the final-state K/V), so per-pass state for the final `K` passes and the backfill needs its own cache path (e.g. `ExactDepthCache`-style or `CopyOnExitCache`-style scratch). Report its extra memory, keep it opt-in, and leave the `recycled` + `coda` defaults and the CDB path untouched.
   - Same parity contract as the items above: greedy-exact against fixed-depth `T`-pass decode, no stale or shallow K/V persisted, any fp drift measured and reported, and `bench_cdb.py --verify` still passes.
 
+- [ ] **TAPS — Scheduling Recursive Reasoning (`arXiv:2609.36653`, zero-retraining, zero-parameter inference-time experiment on `pilot_150m` checkpoints)**: track an Adam-style EMA of the per-loop updates `Δ_k` to separate persistent motion from oscillation, then **over-relax** (`η_k > 1`) for faster convergence and **damp** (`η_k < 1`) when oscillating.
+  - Opt-in flag in `serving.py` / `scripts/eval_sweep.py` only; flag off ⇒ bit-identical decode. It changes the Core state the trained model sees, so the recycled Core K/V and CDB KL exit decisions shift with it.
+  - Report: quality (val PPL and `eval_sweep.py` tasks) and mean executed Core steps vs. plain looping at matched depth and under CDB, with `padded_core_slots == 0` and the training `r_max` stated.
+
 **Acceptance Gate**
 - [ ] `tests/test_speculative.py`: greedy self-speculative output is token-identical to non-speculative fixed-depth target-`r` decode on fp32 CPU (and bf16 CUDA where available); rejected drafts leave no stale K/V; the sampling path matches the target distribution in a seeded statistical test; flag off ⇒ bit-identical to current serving.
 - [ ] Benchmark (`scripts/bench_cdb.py` or a new `scripts/bench_speculative.py`): **`≥ ~1.7×` batch-1 decode tok/s** versus fixed-depth target-`r` decode at exact greedy parity, reporting draft acceptance rate per domain (math/code/prose); `bench_cdb.py --verify` still passes.
@@ -192,6 +196,23 @@
 - [ ] On-policy depth distillation: closes the shallow-vs-deep gap by `≥ 50%` at `r = r_min` (and reports every ladder rung) on held-out `gsm8k`/`MATH`, with `r = 32` accuracy regressing `≤ 1.0 pp` and the abstention, malformed-output, and tool-use gates from Phase 7 still passing. `tests/test_distill_depth.py`: chunked KL matches a dense reference, student rollouts are generated at the student depth, teacher is frozen (no grads), and a 2-step offline tiny-model smoke test passes.
 - [ ] Distillation: off-policy distilled dataset passes decontamination + verifier filters; student SFT/RLVR gains `≥ +3 pp` on target held-out math/code benchmarks over Phase 7 baseline without regressing abstention/tool-use gates.
 - [ ] MoE upcycling: offline unit test verifies router routing to AdamW, exact total/active param counts, and load-balancing loss; continued pretraining beats Phase 6 dense WSD checkpoint on held-out val PPL at matched tokens (with balanced expert utilization and no router collapse).
+
+### Post-Pilot Research Backlog (Late-2026 Candidates) *(bake off only after `pilot_150m` completes on 3× A100-80GB)*
+
+> Not scheduled work. Each item runs on its own branch off post-pilot `main`, is opt-in (default off ⇒ bit-identical to current behavior), and must pass the existing Frozen Invariants, test baseline, and `AGENTS.md` Section 6 guardrails before any merge. Code, configs, tests, and data on `main` stay frozen at the `9e044aa` baseline until the Jan 27 pilot is done.
+
+- [ ] **Inkling 2 Mini Cross-Pass Messages (Core architecture bake-off)**: on a separate branch, compare against `feat/dory2-upgrades` (Adaptive-Delta). Anchor every Core pass to the original Prelude output and inject the previous-pass state through **4 low-rank gated projections** (e.g. rank-32/64) into the Q, K, V, and MLP inputs.
+  - Keep the mandatory `[s, e]` adapter injection and noise-initialized `s_0`; the cross-pass messages are added on top, never as a replacement.
+  - Zero-init (or closed-gate) the new projections so step 0 matches the baseline, and decide explicitly whether the new low-rank 2D weights route to Muon or AdamW (add to `_ADAMW_ONLY_TOKENS` if AdamW).
+  - Gate: at matched tokens, beat both the baseline and Adaptive-Delta on `val_ppl_r32`, keep `val_ppl_r32 < val_ppl_r4` and `val_ppl_r64 ≤ val_ppl_r32 + 0.5`, report ms/step overhead, and preserve flat TBPTT VRAM and `0` recompiles.
+- [ ] **Rectified Looped Transformer (RLT, arXiv:2611.16265, zero-param feedback)**: test RLT's parameter-free feedback stabilization as a zero-overhead alternative to Adaptive-Delta, aiming for the stability benefit without the `+10.9%` step-time cost.
+  - **Reported result**: parameter-free remaining-time interpolation cut perplexity by `4.2%–5.5%` across Pile, FineWeb-Edu (FWE), and OpenWebText (OWT) at `K = 4`. **Prioritize this bake-off ahead of the `feat/dory2-upgrades` Adaptive-Delta retry.**
+  - **Prior rejection caveat**: RLT / Rectified Looped Transformer is listed under Literature Rejections in `AGENTS.md` Section 6 / `docs/RESEARCH_DOSSIER.md` (breaks depth extrapolation, flat-VRAM TBPTT, or token-parallel causal training). The bake-off must show it no longer breaks any of these before it can be kept.
+  - Gate: same depth-gain and extrapolation gates as above, ms/step within noise of baseline, flat TBPTT VRAM across `r = 8, 32, 64`, and `0` recompiles.
+- [ ] **Stability fallback references — FPRM (`arXiv:2606.18206`) and STARS (`arXiv:2605.26733`)**: consult only if `pilot_150m` shows activation-norm drift or oscillation at `r = 32/64` (Post-Pilot Diagnostic, `check_contraction_health` / contraction telemetry). FPRM: residual scaling + damped feedback for pre-norm stability. STARS: stabilizes state-scale drift when `T_test > T_train`. Any adoption follows the same opt-in bake-off and gates as above.
+- [ ] **Phase 8 MoE upcycling variant: Tying the Loop (ICLR 2027)**: add an optional memory-efficient upcycling mode that **shares expert weights across Core layers** while keeping the **routers and attention untied**, to keep quality while cutting VRAM and checkpoint size.
+  - Routers stay per-layer and route to AdamW (`_ADAMW_ONLY_TOKENS`), as in the main sparse upcycling task.
+  - Gate: report exact total/active param counts and checkpoint size against the untied Core-only MoE (`~2.89B` total / `~1.36B` active), and match its held-out val PPL at matched tokens within a stated tolerance, with balanced expert utilization and no router collapse.
 
 ## Post-`prod_1b` Downstream Applications *(optional, only once `prod_1b` is trained)*
 
