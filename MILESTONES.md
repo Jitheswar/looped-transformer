@@ -39,7 +39,18 @@
 2. **Stage 2 — Mid-Training / Annealing (Final 10–15% of `prod_1b` tokens during LR decay):**
    - Swap to **strictly highest-quality sets** (curated textbooks, clean math/code, synthetic reasoning traces, and high-signal technical data) while decaying the learning rate to sharpen reasoning and benchmark performance without losing general fluency.
 
+**Delayed Mixed Depth Schedule (Dory 2.0 drop-in — `prod_1b` only; the Jan 27 `pilot_150m.yaml` baseline stays frozen)**
+1. **Shallow phase — first 50% of Stage 1 tokens:** train at a low fixed loop depth (`r = 1`, or a low `r_mean` such as `2–4`) to build broad representations cheaply. The mandatory `[s, e]` adapter injection, noise-initialized `s_0`, and Coda path stay unchanged; only the sampled `r` changes.
+2. **Mixed-depth phase — second 50% of Stage 1 tokens + all of Stage 2 (annealing):** switch to the standard Log-Normal Poisson sampler with `r_mean = 32` / `r_max = 64`, targeting **`~1.3×` the shallow-base compute** instead of deep looping for the full run (the exact ratio is reported from `estimate_tbptt_step_flops`, not assumed).
+- **Boundary contract (`configs/prod_1b.yaml`, `src/looped_tf/config.py`, `scripts/train.py`):**
+  - Add an explicit config block (e.g. `depth_schedule: {mode: "delayed_mixed", switch_token_frac: 0.5, shallow_r: 1}`) that defaults to *off*, so existing configs and the pilot baseline behave exactly as before.
+  - The active depth phase must be a **pure function of the global step / tokens consumed** (never of wall-clock or in-memory counters), so `--resume auto` recomputes it identically. Record the schedule and the switch step in checkpoint metadata and fail loudly if a resumed config disagrees with it.
+  - The shallow→mixed switch happens **within the same Stage-1 shards** and must **not** reset the `MemmapShardDataset` cursor `{shard_idx, token_offset, epoch}`, the optimizer, the WSD scheduler, or the `sample_depths_distributed` RNG state. Only the later Stage-2 shard swap resets the dataset cursor, as described below.
+  - With `r = 1`, the TBPTT warmup is empty and the `aux_step_idx` window `[max(0, r - k_bptt), r - 1)` is empty too: the shallow phase must skip or zero-weight `loss_aux` explicitly instead of sampling from an empty range. Rank-0 sampling + 1 broadcast per optimizer step must still hold in both phases.
+  - Re-check `0` `torch.compile` recompiles and flat TBPTT VRAM across the switch (`r = 1` → `r_max = 64`).
+
 **Tasks**
+- [ ] Implement the opt-in **Delayed Mixed Depth** schedule above (`config.py`, `sampling.py`, `scripts/train.py`, `configs/prod_1b.yaml`), including checkpoint metadata and the boundary contract.
 - [ ] Reconcile `configs/prod_1b.yaml` token target & allocation: either confirm a smaller budget (e.g. `3B–6B` tokens) or update `data_dir`, `total_steps` (`12,716` for 15B / `25,431` for 30B), `warmup_steps`, and multi-job wall-time plan (`~30–59 days` on `3× A100-80GB`, or add nodes/GPUs).
 - [ ] Expand decontamination (`src/looped_tf/decontaminate.py`, `configs/data_pilot_mix.yaml`): extend `SUPPORTED_BENCHMARKS` beyond `arc_challenge`, `hellaswag`, `gsm8k` to include **`MATH`** (and any additional Phase 7 eval sets, e.g., HumanEval/MBPP/MMLU), handle short items (`< 13` words), and invalidate/rebuild cached indexes whenever the benchmark list changes.
 - [ ] Add WSD LR schedule (`lr_schedule: "wsd"`: linear warmup → constant stable LR → configurable decay) in `src/looped_tf/config.py` and `scripts/train.py` (enables pause/eval/budget extension or MoE upcycling).
@@ -55,6 +66,8 @@
 - [ ] `tests/test_wsd.py`: schedule math + exact checkpoint resume across warmup, stable, and decay boundaries (including shard-swap cursor reset).
 - [ ] **Controlled annealing gate**: Stage-2 WSD decay achieves lower held-out val PPL on math, code, and prose than a **matched Stage-1-mix control run** (identical WSD decay on Stage-1 shards, isolating data-quality gain from LR decay alone).
 - [ ] Clean decontamination report covering `arc_challenge`, `hellaswag`, `gsm8k`, and `MATH`.
+- [ ] `tests/test_depth_schedule.py`: depth phase is a deterministic function of global step; preemption + `--resume auto` exactly at, just before, and just after the shallow→mixed switch reproduces the uninterrupted loss trajectory (`|Δloss| = 0` on CPU fp32) with an unchanged dataset cursor; `loss_aux` is handled for `r = 1`; `0` recompiles across the switch; schedule off ⇒ bit-identical to current behavior.
+- [ ] **Delayed-mixed-depth ablation gate** (`scripts/ablate_local.py` scale before `prod_1b`): at matched tokens, delayed mixed depth reaches `val_ppl_r32` within `≤ 1%` of the full-run mixed-depth control with `val_ppl_r32 < val_ppl_r4` and `val_ppl_r64 ≤ val_ppl_r32 + 0.5` (depth gain and extrapolation preserved), and logs the measured compute / wall-clock saving.
 
 ## Phase 7 — Post-Training Stack (1.1B)
 
@@ -79,6 +92,11 @@
   - **Dr. GRPO**: removes `1/|y_i|` length normalization (divides sequence loss by a **fixed constant** `max_tokens`) and removes group-std division (`Â_i = r_i - mean(r)`). KL regularization to SFT reference is optional (`β_KL ≥ 0`) and explicitly configured.
   - **Policy depth contract for log-probs**: Because `PreludeCoreCodaLM` has variable recurrence depth `r`, rollouts **must record the executed depth(s)** (either fixed `r = default_r` or per-token exit depths `r_t` under CDB) and replay the **exact same depth(s)** when computing `π_old(y|x)`, `π_θ(y|x)`, and (if used) `π_ref(y|x)` so importance ratios `π_θ / π_old` remain unbiased (`1.0` at step 0).
   - **GSPO note**: if upcycling to MoE later (Phase 8), switch to sequence-level importance ratios.
+- [ ] **Difficulty-Aware GRPO Loop Routing (Dory 2.0 drop-in)**:
+  - **One fixed loop count per prompt**: assign a single `r_prompt` to each prompt, shared by **all `G` rollouts in that GRPO group**, and replay that same `r_prompt` for `π_old`, `π_θ`, and `π_ref`. This removes the undefined-depth log-prob ambiguity (no per-token CDB exit depths during RL rollouts), and group-relative advantages compare completions generated at the same compute. Bucket rollouts and log-prob passes by `r_prompt` (as `ContinuousDepthBatcher` buckets `exact_depth` rows), so every forward runs at a uniform depth.
+  - **Difficulty-aware curriculum**: before RL, estimate each training prompt's pass rate `p_0` with the Phase 7A SFT checkpoint (`K` samples at the default depth, decontaminated train split only), and route harder prompts (lower `p_0`) to deeper loop budgets (e.g. tiers `r ∈ {4, 16, 32, 64}`).
+  - **Shallow-heavy rollout mix**: keep the per-batch tier ratio shallow-heavy (e.g. `4:1:1:1` shallow-to-deep) to keep rollout generation throughput high. Log per-tier pass rate, reward, and rollout tok/s, and refresh `p_0` periodically as the policy improves.
+  - Depth is **assigned by the curriculum, never rewarded or penalized**, which keeps the Unpenalized CoT rule below intact.
 - [ ] Deterministic verifiers in `src/looped_tf/verifiers.py`: math (`sympy` + boxed extraction), code (sandboxed Python + timeouts + unit tests), tool use (strict JSON/schema validation).
 - [ ] **Unpenalized CoT (Mandatory)**: score final answer after `<|/think|>` only; never attach length/style/monitor penalties to `<|think|>...<|/think|>` or penalize CDB exit depth `r_t`.
 - [ ] **Calibration Reward & Malformed Output Handling** (avoiding 1.1B abstention collapse):
@@ -87,6 +105,7 @@
 
 **Acceptance Gate**
 - [ ] `tests/test_rlvr.py`: unit tests for all verifiers, malformed-output scoring, DAPO (`β_KL = 0`, token-level norm, Clip-Higher) vs. Dr. GRPO (constant length norm, unscaled `r_i - mean(r)`) loss parity, and policy-depth replay (`π_θ / π_old == 1.0` at step 0); assert gradients flow through `<|think|>` via sequence-level outcome reward with zero auxiliary penalties on `<|think|>` or `r_t`; 2-step offline tiny-model smoke test (finite loss, checkpoint save/reload).
+- [ ] `tests/test_rlvr.py` (loop routing): all `G` rollouts in a group share one `r_prompt`, which is replayed exactly for `π_old` / `π_θ` / `π_ref` (`π_θ / π_old == 1.0` at step 0 for every depth tier); difficulty routing is monotone in `p_0`; realized tier mix matches the configured ratio (e.g. `4:1:1:1`) within sampling tolerance.
 - [ ] Eval gate vs. Phase 7A SFT: `≥ +5 pp` on held-out `gsm8k` or `MATH` (and non-regression on code/tool-use verifiers), with answerable-set abstention rate `≤ 15%` (no abstention collapse) and malformed-output rate `≤ 2%`.
 
 ### 7C — Pairwise Preference Tuning (`scripts/dpo.py`)
@@ -109,9 +128,26 @@
 **Acceptance Gate**
 - [ ] Calibrated CDB matches fixed `r=32` accuracy within `≤ 1.0 pp` on held-out `gsm8k`/`arc_challenge`/`hellaswag` while reducing mean executed Core steps by `≥ 25%` and reporting both mean exit depth and mean executed steps (with `padded_core_slots == 0`).
 
+### 7E — Self-Speculative Decoding *(Serving Optimization — `src/looped_tf/serving.py`, `scripts/serve.py`)*
+
+**Tasks**
+- [ ] **Self-speculative decoding (Dory 2.0 drop-in)**: no extra draft model and no retraining. Draft `γ` candidate tokens at low depth (`r = 1` or `r_min`) and verify them **in parallel at the target high depth** with the same checkpoint. Accept the longest matching prefix (greedy) or apply the standard speculative-sampling accept/resample rule (sampling), so the output distribution is unchanged.
+  - **Opt-in only**: add as a flag (e.g. `--speculative --draft-r 1 --draft-len γ`). Defaults stay `kv_cache_mode="recycled"` + `halting_probe="coda"`, and the CDB path is untouched.
+  - **KV-cache correctness**: shallow-draft Core K/V must never persist as target-depth state. The verify pass overwrites the K/V of accepted positions at target depth, and rejected positions are rolled back (truncate sequence position / discard scratch, e.g. via `CopyOnExitCache` scratch + `commit_exit` or a separate draft cache), with `reset()` clearing any added scratch.
+  - **Parity caveat**: verification is a multi-token (`q > 1`) pass, while `CDBStreamingEngine` prefills one token at a time *because* batched prefill broke bit-exact CDB greedy parity. Exact parity is therefore defined against **fixed-depth target-`r` decode using the same verify kernel path**, and any fp drift versus per-token decode must be measured and reported, not tolerated silently.
+
+**Acceptance Gate**
+- [ ] `tests/test_speculative.py`: greedy self-speculative output is token-identical to non-speculative fixed-depth target-`r` decode on fp32 CPU (and bf16 CUDA where available); rejected drafts leave no stale K/V; the sampling path matches the target distribution in a seeded statistical test; flag off ⇒ bit-identical to current serving.
+- [ ] Benchmark (`scripts/bench_cdb.py` or a new `scripts/bench_speculative.py`): **`≥ ~1.7×` batch-1 decode tok/s** versus fixed-depth target-`r` decode at exact greedy parity, reporting draft acceptance rate per domain (math/code/prose); `bench_cdb.py --verify` still passes.
+
 ## Phase 8 — Optional Post-1.1B Scaling *(start only after Phase 7 is evaluated and green)*
 
-- [ ] Open-weights distillation (`scripts/distill_data.py`): batched vLLM on `3× A100-80GB` using Apache 2.0 teachers (selected via current research) to generate **off-policy** teacher-distilled SFT/RLVR data (not on-policy student rollouts).
+- [ ] **On-Policy Depth Distillation (Dory 2.0 drop-in — primary distillation track, `scripts/distill_depth.py`)**: this replaces external-teacher logit distillation, which suffers from tokenizer mismatch and off-policy drift, with **on-policy self-distillation down a depth ladder**.
+  - **Teacher**: freeze the post-RLVR checkpoint (Phase 7B/7C) evaluated at max depth (`r = 32` / `r_max`). It shares the `looped_50k` tokenizer, so full-vocab per-token logit KL is valid.
+  - **Ladder**: distill step by step to shallower loop counts (e.g. `32 → 16 → 8 → 4 → 2 → 1`, down to `r_min`). Each rung initializes from the previous rung's student, and the **student generates its own rollouts** at its current depth. The loss is per-token (reverse) KL to the frozen teacher's logits on those student samples. No external reward model or verifier is required.
+  - **Weight-sharing caveat**: every depth shares the same Core weights, so pushing shallow depths can regress deep-depth behavior. Mix in prompts evaluated at the higher rungs (or a teacher-depth self-consistency term) and gate on non-regression at `r = 32`.
+  - **Implementation notes**: teacher forwards run `no_grad`/`inference_mode` at fixed depth. The full-vocab KL (`V = 50304`) needs a chunked soft-target kernel (the current Triton chunked CE only supports hard labels). Any new 2D parameters must follow `_ADAMW_ONLY_TOKENS` routing. Re-run 7D CDB calibration (`r_min`, `tau`) afterwards, because exit depths will shift.
+- [ ] *(Secondary / optional)* Open-weights distillation (`scripts/distill_data.py`): batched vLLM on `3× A100-80GB` using Apache 2.0 teachers (selected via current research) to generate **off-policy** teacher-distilled SFT/RLVR data (not on-policy student rollouts).
   - **Tokenizer mismatch caveat**: student uses custom `looped_50k` (`vocab_size=50304`), so **logit/KL distillation is incompatible** with external teachers without cross-tokenizer alignment/projection; restrict to text/sequence-level distillation.
   - **vLLM `TP=3` head-count divisibility**: while `prod_1b` itself (`n_heads=18, n_kv_heads=6`) is divisible by 3, many Apache 2.0 teachers use power-of-2 head counts (e.g., `n_kv_heads=4/8`, `n_heads=32/40/64`) that fail `tensor_parallel_size=3`. Select a teacher with `n_heads % 3 == 0` and `n_kv_heads % 3 == 0`, or run vLLM with `TP=1`/`TP=2` or data-parallel replicas.
 - [ ] Sparse upcycling (`1.1B` dense → MoE, `E = 8` experts, top-2 active): branch from Phase 6 WSD stable checkpoint, duplicate FFNs (`42.47M` params/layer in `prod_1b`: `d=2304, mlp=6144`), add load-balanced routers, and continue pretraining.
@@ -121,6 +157,7 @@
   - **Optimizer routing**: add MoE router 2D weights to `_ADAMW_ONLY_TOKENS` in `src/looped_tf/optim.py` so routers optimize with **AdamW** (not Muon).
 
 **Acceptance Gates**
+- [ ] On-policy depth distillation: closes the shallow-vs-deep gap by `≥ 50%` at `r = r_min` (and reports every ladder rung) on held-out `gsm8k`/`MATH`, with `r = 32` accuracy regressing `≤ 1.0 pp` and the abstention, malformed-output, and tool-use gates from Phase 7 still passing. `tests/test_distill_depth.py`: chunked KL matches a dense reference, student rollouts are generated at the student depth, teacher is frozen (no grads), and a 2-step offline tiny-model smoke test passes.
 - [ ] Distillation: off-policy distilled dataset passes decontamination + verifier filters; student SFT/RLVR gains `≥ +3 pp` on target held-out math/code benchmarks over Phase 7 baseline without regressing abstention/tool-use gates.
 - [ ] MoE upcycling: offline unit test verifies router routing to AdamW, exact total/active param counts, and load-balancing loss; continued pretraining beats Phase 6 dense WSD checkpoint on held-out val PPL at matched tokens (with balanced expert utilization and no router collapse).
 
