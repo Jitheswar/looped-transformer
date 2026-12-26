@@ -12,6 +12,11 @@
 - **Runtime**: Python `>=3.10`, PyTorch `>=2.5.0` (required for native SDPA `enable_gqa`).
 - **Test Baseline**: `.venv/bin/pytest -q` 100% green (`171` core + `78` Pass-1 audit = `249` pre-Pass-2 baseline, plus Pass-2 audit suites; `0` `torch.compile` graph breaks or recompile warnings).
 
+## Evaluation & Reporting Hygiene — Recurrence-Depth Extrapolation (`arXiv:2611.35712`)
+
+- **Rule (applies to all `pilot_150m` and `prod_1b` reporting)**: a gain at a higher inference depth counts as **recurrence-depth extrapolation** only when it is measured strictly **beyond the maximum loop depth seen in training** (e.g. if training clamps at `r_max = 32`, evaluate at `r = 48, 64, 96`). Gains at depths up to the training `r_max` are reported as **in-distribution depth gain**, not extrapolation.
+- **Current configs**: both `configs/pilot_150m.yaml` and `configs/prod_1b.yaml` sample training depths clamped to `r_max = 64` (`sampling.py`). So the existing `val_ppl_r64 ≤ val_ppl_r32 + 0.5` checks in the Phase 5 and Phase 6 gates measure in-distribution stability at `r_max`. Extrapolation claims need evaluations at `r > 64` (e.g. `r = 96, 128`), and reports must state the training `r_max` next to every depth result.
+
 ## Phase 5 — HPC Pilot Canary (`configs/pilot_150m.yaml`) `[NEXT — JAN 27]`
 
 **Tasks**
@@ -152,6 +157,13 @@
 - [ ] **LoopFold (`arXiv:2610.35556`, post-pilot, only if deep-loop decode latency is still a bottleneck)**: batched predictor/corrector parallelization across recurrent depths (reported up to `46%` decode latency reduction vs. sequential looping), evaluated alongside Self-Speculative Decoding.
   - Opt-in flag only; defaults stay `kv_cache_mode="recycled"` + `halting_probe="coda"` and the CDB path is untouched.
   - Same parity contract as self-speculative decoding: define exactness against fixed-depth target-`r` decode, measure and report any fp drift, leave no stale Core K/V, and keep `bench_cdb.py --verify` passing.
+
+- [ ] **Late Entry + Wake Verification (`arXiv:2611.24576`, top-tier post-pilot serving candidate, zero retraining)**: evaluated alongside Self-Speculative Decoding and LoopFold.
+  - **Late entry**: new candidate tokens skip the early passes and enter only the final `K` passes over a full-depth context cache, then backfill their true `1 → T` KV states inside later forward calls at zero extra serial calls.
+  - **Wake verification**: checks exact `T`-pass greedy equivalence (`τ = 0`) inside the same output GEMM, avoiding the shallow-KV context degradation of standard early exit.
+  - **Target**: `5.2×–8.4×` greedy-exact decode speedup at `T ∈ {8, 16, 32, 64}` (up to `12.5×` lossy, reported separately and never as exact).
+  - **Cache caveat**: the default `RecycledFinalStateCache` keeps one Core slot per layer (the final-state K/V), so per-pass state for the final `K` passes and the backfill needs its own cache path (e.g. `ExactDepthCache`-style or `CopyOnExitCache`-style scratch). Report its extra memory, keep it opt-in, and leave the `recycled` + `coda` defaults and the CDB path untouched.
+  - Same parity contract as the items above: greedy-exact against fixed-depth `T`-pass decode, no stale or shallow K/V persisted, any fp drift measured and reported, and `bench_cdb.py --verify` still passes.
 
 **Acceptance Gate**
 - [ ] `tests/test_speculative.py`: greedy self-speculative output is token-identical to non-speculative fixed-depth target-`r` decode on fp32 CPU (and bf16 CUDA where available); rejected drafts leave no stale K/V; the sampling path matches the target distribution in a seeded statistical test; flag off ⇒ bit-identical to current serving.
